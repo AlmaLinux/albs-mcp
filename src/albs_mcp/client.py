@@ -4,9 +4,10 @@ import fnmatch
 import os
 import re
 from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -18,6 +19,7 @@ from .constants import (
     BUILD_TASK_COMPLETED,
     CVE_ID_PATTERN,
     GIT_API,
+    GIT_HOST,
     LOG_CLIP_LEAD_CHARS,
     LOG_MAX_LINE_CHARS,
     LOG_MAX_RESULT_CHARS,
@@ -26,10 +28,14 @@ from .constants import (
     LOG_SEARCH_MAX_MATCHES,
     MODULE_PREVIEW_TIMEOUT,
     OPT_IN_ARCHES,
+    REF_TYPE_BRANCH,
+    REF_TYPE_SRPM,
+    REF_TYPE_TAG,
     RH_ADVISORY_ID_PATTERN,
     RH_CSAF_BASE,
     RH_CVE_API,
     RH_VEX_BASE,
+    RPMS_GIT_BASE,
     SECURE_BOOT_PACKAGES,
 )
 
@@ -124,6 +130,64 @@ def tag_branch(tag: str) -> str | None:
     if len(parts) == 3 and parts[0] in ("imports", "changed") and parts[1]:
         return parts[1]
     return None
+
+
+def package_git_url(key: str) -> str:
+    """Git repo a create_build package builds from: rpms/<name>, or the URL."""
+    if key.startswith(("http://", "https://")):
+        return key
+    return f"{RPMS_GIT_BASE}/{key}.git"
+
+
+def is_almalinux_git(url: str) -> bool:
+    """Whether *url* is a git.almalinux.org repo (refs checkable via its API)."""
+    return urlparse(url).hostname == GIT_HOST
+
+
+def check_build_refs(
+    keys: list[str],
+    *,
+    branch: str | None,
+    from_tag: bool,
+    from_srpm: bool,
+    package_refs: Mapping[str, Any] | None,
+) -> None:
+    """Fail-fast check of how a create_build's packages get their git ref.
+
+    *branch* is the ref of every package without its own entry in
+    *package_refs* (keyed by the package key); with every package listed
+    the branch may be left out. Per-package refs need git sources, so not
+    with from_srpm.
+    """
+    refs = package_refs or {}
+    if from_tag and branch:
+        raise ValueError("from_tag and branch cannot be used together")
+    if refs and from_srpm:
+        raise ValueError(
+            "Per-package git refs cannot be used with from_srpm "
+            "(an SRPM build has no git ref)."
+        )
+    unknown = [k for k in refs if k not in keys]
+    if unknown:
+        raise ValueError(
+            f"Per-package ref for a package not in this build: "
+            f"{', '.join(unknown)}. Packages: {', '.join(keys)}."
+        )
+    empty = [k for k, v in refs.items() if not v]
+    if empty:
+        raise ValueError(f"Empty per-package git ref for: {', '.join(empty)}.")
+    if branch or from_tag or from_srpm:
+        return
+    if not refs:
+        raise ValueError(
+            "At least one of branch, from_tag, or from_srpm must be set"
+        )
+    missing = [k for k in keys if k not in refs]
+    if missing:
+        raise ValueError(
+            f"No git ref for: {', '.join(missing)}. Set branch (the ref of "
+            f"every package without its own) or give each one a per-package ref."
+        )
 
 
 def srpm_package_name(url: str) -> str:
@@ -828,16 +892,21 @@ class ALBSClient:
         add_epel_dist: bool = False,
         independent_tasks: bool = False,
         task_mock_options: dict[str, dict[str, Any]] | None = None,
+        package_refs: dict[str, tuple[str, int]] | None = None,
     ) -> dict[str, Any]:
         """Create a build of *packages* (``{name_or_url: ref}`` each). Requires JWT.
 
         *task_mock_options* are per-task mock_options, by the package's key
         (build_configs overrides); ALBS applies them on top of the build's.
+        *package_refs* gives a package its own ``(git_ref, ref_type)`` (see
+        resolve_package_refs) over the build's branch / tag; ALBS takes the
+        ref per task, so one build can mix branches and tags.
         """
-        if not from_tag and not branch and not from_srpm:
-            raise ValueError("At least one of branch, from_tag, or from_srpm must be set")
-        if from_tag and branch:
-            raise ValueError("from_tag and branch cannot be used together")
+        check_build_refs(
+            [next(iter(p)) for p in packages],
+            branch=branch, from_tag=from_tag, from_srpm=from_srpm,
+            package_refs=package_refs,
+        )
 
         platform_entries = await self._platform_entries(
             platforms, arch_list, independent_tasks
@@ -852,19 +921,22 @@ class ALBSClient:
                         f"Use nosecureboot=True to override."
                     )
 
-        ref_type = 3 if from_srpm else (2 if from_tag else 1)
+        ref_type = (
+            REF_TYPE_SRPM if from_srpm
+            else REF_TYPE_TAG if from_tag else REF_TYPE_BRANCH
+        )
         tasks = []
         for pkg in packages:
             for pkg_name, pkg_tag in pkg.items():
-                is_url = pkg_name.startswith(("http://", "https://"))
                 task: dict[str, Any] = {
-                    "url": pkg_name if (ref_type == 3 or is_url)
-                    else f"https://git.almalinux.org/rpms/{pkg_name}.git",
+                    "url": pkg_name if from_srpm else package_git_url(pkg_name),
                     "ref_type": ref_type,
                     "module_platform_version": "null",
                     "module_version": "null",
                 }
-                if ref_type != 3:
+                if pkg_name in (package_refs or {}):
+                    task["git_ref"], task["ref_type"] = package_refs[pkg_name]
+                elif not from_srpm:
                     task["git_ref"] = pkg_tag if from_tag else branch
                 opts = {
                     k: (dict(v) if isinstance(v, dict) else v)
@@ -915,7 +987,7 @@ class ALBSClient:
         "name:" when the template allows any stream). Nothing is created.
         """
         payload = {
-            "ref": {"url": module_url, "git_ref": branch, "ref_type": 1},
+            "ref": {"url": module_url, "git_ref": branch, "ref_type": REF_TYPE_BRANCH},
             "platform_name": platform,
             "platform_arches": arch_list,
             "flavors": flavor_ids or [],
@@ -1005,17 +1077,54 @@ class ALBSClient:
             data["platform_flavors"] = flav_ids
         return await self._post_build(data), task
 
-    async def git_ref_exists(self, repo_url: str, ref: str) -> bool:
-        """Whether *ref* (a branch or tag) exists in a git.almalinux.org repo."""
-        path = repo_url.split("git.almalinux.org/", 1)[-1].rstrip("/").removesuffix(".git")
+    async def git_ref_type(self, repo_url: str, ref: str) -> int | None:
+        """ALBS ref_type of *ref* in a git.almalinux.org repo.
+
+        REF_TYPE_BRANCH or REF_TYPE_TAG (a branch wins over a tag of the same
+        name); None when the repo has neither.
+        """
+        path = repo_url.split(f"{GIT_HOST}/", 1)[-1].rstrip("/").removesuffix(".git")
         base = f"{GIT_API}/repos/{path}"
-        for kind in ("branches", "tags"):
+        for kind, ref_type in (("branches", REF_TYPE_BRANCH), ("tags", REF_TYPE_TAG)):
             r = await self._http.get(f"{base}/{kind}/{quote(ref, safe='')}")
             if r.status_code == 200:
-                return True
+                return ref_type
             if r.status_code != 404:
                 r.raise_for_status()
-        return False
+        return None
+
+    async def git_ref_exists(self, repo_url: str, ref: str) -> bool:
+        """Whether *ref* (a branch or tag) exists in a git.almalinux.org repo."""
+        return await self.git_ref_type(repo_url, ref) is not None
+
+    async def resolve_package_refs(
+        self, refs: dict[str, str]
+    ) -> dict[str, tuple[str, int]]:
+        """``{package key: (git_ref, ref_type)}`` for per-package refs.
+
+        A ref of a git.almalinux.org repo is looked up there: a branch or a
+        tag, and one that is neither fails (ValueError naming every missing
+        ref). A repo elsewhere cannot be checked; its ref is sent as a branch
+        (ref_type only labels the task, the build node checks out either).
+        """
+        resolved: dict[str, tuple[str, int]] = {}
+        missing: list[str] = []
+        for key, ref in refs.items():
+            url = package_git_url(key)
+            if not is_almalinux_git(url):
+                resolved[key] = (ref, REF_TYPE_BRANCH)
+                continue
+            ref_type = await self.git_ref_type(url, ref)
+            if ref_type is None:
+                missing.append(f"{url} {ref}")
+            else:
+                resolved[key] = (ref, ref_type)
+        if missing:
+            raise ValueError(
+                f"Git ref does not exist on {GIT_HOST} (no such branch or "
+                f"tag): {', '.join(missing)}."
+            )
+        return resolved
 
     async def _post_build(self, data: dict[str, Any]) -> dict[str, Any]:
         r = await self._http.post(

@@ -76,6 +76,10 @@ albs create-build AlmaLinux-10 https://example.com/pkg.src.rpm --from-srpm
 # Multiple packages
 albs create-build AlmaLinux-9 bash glibc openssl --branch c9s
 
+# Mixed git refs in one build: --branch is the default, --package-ref gives one
+# package its own branch or tag (must exist on git.almalinux.org)
+albs create-build AlmaLinux-8 httpd mod_http2 --branch a8-stream-2.4 --package-ref mod_http2=c8
+
 # Skip tests
 albs create-build AlmaLinux-9 bash --branch c9s --skip-tests
 

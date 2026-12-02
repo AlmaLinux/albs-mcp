@@ -10,13 +10,16 @@ import pytest
 from albs_mcp.client import (
     ALBSClient,
     build_module_task,
+    check_build_refs,
     clip_line,
     default_arches,
     extract_el_version,
     get_completed_task_ids,
     get_whole_package_task_ids,
+    is_almalinux_git,
     match_build_config,
     opt_in_arches,
+    package_git_url,
     srpm_package_name,
     tag_branch,
 )
@@ -2091,3 +2094,195 @@ async def test_create_module_build_bad_arch(client):
         await client.create_module_build(
             "u", "b", "AlmaLinux-8", arch_list=["riscv64"],
         )
+
+
+# ── create_build: per-package git refs ────────────────────────────────
+
+def _build_client(client):
+    client._platforms_cache = {"AlmaLinux-8": ["x86_64", "aarch64"]}
+    client._http.post = AsyncMock(
+        return_value=_mock_response({"id": 99990, "created_at": "2026-12-02T00:00:00"})
+    )
+    return client
+
+
+def _posted_refs(client) -> list[tuple[str, str | None, int]]:
+    return [
+        (t["url"].rsplit("/", 1)[-1], t.get("git_ref"), t["ref_type"])
+        for t in client._http.post.call_args[1]["json"]["tasks"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_mix_branches(client):
+    """branch is every package's default; a package ref overrides it per task."""
+    _build_client(client)
+    await client.create_build(
+        packages=[{"httpd": "None"}, {"mod_http2": "None"}, {"apr": "None"}],
+        platforms=["AlmaLinux-8"],
+        branch="a8",
+        package_refs={"httpd": ("c8", 1)},
+    )
+    assert _posted_refs(client) == [
+        ("httpd.git", "c8", 1), ("mod_http2.git", "a8", 1), ("apr.git", "a8", 1),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_tag_in_branch_build(client):
+    _build_client(client)
+    await client.create_build(
+        packages=[{"httpd": "None"}, {"mod_http2": "None"}],
+        platforms=["AlmaLinux-8"],
+        branch="a8",
+        package_refs={"httpd": ("imports/c8/httpd-2.4.37-65.el8", 2)},
+    )
+    assert _posted_refs(client) == [
+        ("httpd.git", "imports/c8/httpd-2.4.37-65.el8", 2),
+        ("mod_http2.git", "a8", 1),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_branch_in_tag_build(client):
+    _build_client(client)
+    await client.create_build(
+        packages=[{"bash": "imports/c8/bash-4.4.20-5.el8"}, {"httpd": "x"}],
+        platforms=["AlmaLinux-8"],
+        from_tag=True,
+        package_refs={"httpd": ("a8", 1)},
+    )
+    assert _posted_refs(client) == [
+        ("bash.git", "imports/c8/bash-4.4.20-5.el8", 2), ("httpd.git", "a8", 1),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_cover_all_no_branch(client):
+    _build_client(client)
+    await client.create_build(
+        packages=[{"httpd": "None"}, {"https://github.com/u/tool.git": "None"}],
+        platforms=["AlmaLinux-8"],
+        package_refs={"httpd": ("c8", 1), "https://github.com/u/tool.git": ("dev", 1)},
+    )
+    assert _posted_refs(client) == [("httpd.git", "c8", 1), ("tool.git", "dev", 1)]
+    url = client._http.post.call_args[1]["json"]["tasks"][1]["url"]
+    assert url == "https://github.com/u/tool.git"
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_partial_without_branch_posts_nothing(client):
+    _build_client(client)
+    with pytest.raises(ValueError, match="No git ref for: mod_http2"):
+        await client.create_build(
+            packages=[{"httpd": "None"}, {"mod_http2": "None"}],
+            platforms=["AlmaLinux-8"],
+            package_refs={"httpd": ("c8", 1)},
+        )
+    client._http.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_unknown_package(client):
+    _build_client(client)
+    with pytest.raises(ValueError, match="not in this build: nginx. Packages: httpd"):
+        await client.create_build(
+            packages=[{"httpd": "None"}], platforms=["AlmaLinux-8"],
+            branch="a8", package_refs={"nginx": ("c8", 1)},
+        )
+    client._http.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_not_with_srpm(client):
+    _build_client(client)
+    srpm = "https://example.com/httpd-2.4.37-65.el8.src.rpm"
+    with pytest.raises(ValueError, match="cannot be used with from_srpm"):
+        await client.create_build(
+            packages=[{srpm: "None"}], platforms=["AlmaLinux-8"],
+            from_srpm=True, package_refs={srpm: ("c8", 1)},
+        )
+    client._http.post.assert_not_called()
+
+
+def test_check_build_refs_empty_ref():
+    with pytest.raises(ValueError, match="Empty per-package git ref for: httpd"):
+        check_build_refs(
+            ["httpd"], branch="a8", from_tag=False, from_srpm=False,
+            package_refs={"httpd": ""},
+        )
+
+
+def test_check_build_refs_backward_compatible_messages():
+    with pytest.raises(ValueError, match="At least one of branch"):
+        check_build_refs(
+            ["bash"], branch=None, from_tag=False, from_srpm=False, package_refs=None,
+        )
+    with pytest.raises(ValueError, match="cannot be used together"):
+        check_build_refs(
+            ["bash"], branch="c9s", from_tag=True, from_srpm=False, package_refs=None,
+        )
+
+
+def test_package_git_url_and_host():
+    assert package_git_url("httpd") == "https://git.almalinux.org/rpms/httpd.git"
+    assert package_git_url("https://github.com/u/r.git") == "https://github.com/u/r.git"
+    assert is_almalinux_git("https://git.almalinux.org/rpms/httpd.git")
+    assert not is_almalinux_git("https://github.com/u/git.almalinux.org.git")
+
+
+def _git_get(existing: set[str]):
+    """Fake gitea GET: 200 for the URLs in *existing*, 404 otherwise."""
+    async def get(url, *a, **kw):
+        return _mock_response({}, status_code=200 if url in existing else 404)
+    return AsyncMock(side_effect=get)
+
+
+GITEA = "https://git.almalinux.org/api/v1/repos/rpms"
+
+
+@pytest.mark.asyncio
+async def test_resolve_package_refs_branch_and_tag(client):
+    client._http.get = _git_get({
+        f"{GITEA}/httpd/branches/c8",
+        f"{GITEA}/mod_http2/tags/imports%2Fc8%2Fmod_http2-1.15.7-10.el8",
+    })
+    refs = await client.resolve_package_refs({
+        "httpd": "c8",
+        "mod_http2": "imports/c8/mod_http2-1.15.7-10.el8",
+    })
+    assert refs == {
+        "httpd": ("c8", 1),
+        "mod_http2": ("imports/c8/mod_http2-1.15.7-10.el8", 2),
+    }
+
+
+@pytest.mark.asyncio
+async def test_resolve_package_refs_reports_every_missing_ref(client):
+    client._http.get = _git_get({f"{GITEA}/apr/branches/a8"})
+    with pytest.raises(ValueError) as exc:
+        await client.resolve_package_refs(
+            {"httpd": "c8-typo", "apr": "a8", "mod_http2": "a9"}
+        )
+    msg = str(exc.value)
+    assert "no such branch or tag" in msg
+    assert "rpms/httpd.git c8-typo" in msg
+    assert "rpms/mod_http2.git a9" in msg
+    assert "apr" not in msg
+
+
+@pytest.mark.asyncio
+async def test_resolve_package_refs_external_repo_unchecked(client):
+    client._http.get = AsyncMock()
+    refs = await client.resolve_package_refs({"https://github.com/u/tool.git": "dev"})
+    assert refs == {"https://github.com/u/tool.git": ("dev", 1)}
+    client._http.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_git_ref_type_raises_on_server_error(client):
+    resp = _mock_response({}, status_code=500)
+    resp.raise_for_status = MagicMock(side_effect=RuntimeError("HTTP 500"))
+    client._http.get = AsyncMock(return_value=resp)
+    with pytest.raises(RuntimeError):
+        await client.git_ref_type("https://git.almalinux.org/rpms/httpd.git", "c8")

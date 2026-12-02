@@ -29,7 +29,7 @@ Two ways to use:
 
 ### With a JWT token (authenticated)
 
-- **Create builds** — specify packages, platform(s), branch/tag/SRPM. Supports multiple platforms in a single build (e.g. AlmaLinux-8 + AlmaLinux-9). Architectures default to each platform's full list, minus opt-in arches (riscv64 on AlmaLinux-10 is built only when you ask for it), unless you override. Supports custom Git URLs for repos outside `git.almalinux.org` (e.g. GitHub, GitLab). Supports all mkbuild.py options: linked builds, mock definitions, excludes, flavors, secureboot, modules, with/without. Per-package overrides from [build_configs](https://git.almalinux.org/almalinux/build_configs) (extra flavors, Secure Boot, linked builds, per-task mock options) are checked and applied automatically.
+- **Create builds** — specify packages, platform(s), branch/tag/SRPM. Supports multiple platforms in a single build (e.g. AlmaLinux-8 + AlmaLinux-9). Architectures default to each platform's full list, minus opt-in arches (riscv64 on AlmaLinux-10 is built only when you ask for it), unless you override. Supports custom Git URLs for repos outside `git.almalinux.org` (e.g. GitHub, GitLab). One build can mix git refs: `branch` is every package's default and `package_refs` (`mod_http2=c8`) gives a package its own branch or tag, checked on `git.almalinux.org`. Supports all mkbuild.py options: linked builds, mock definitions, excludes, flavors, secureboot, modules, with/without. Per-package overrides from [build_configs](https://git.almalinux.org/almalinux/build_configs) (extra flavors, Secure Boot, linked builds, per-task mock options) are checked and applied automatically.
 - **Create module builds** — build a modular stream (e.g. `perl-DBI:1.641` on AlmaLinux-8) exactly like the web UI: ALBS's module preview reads `modules.yaml` of the module branch, every component is built, and ALBS computes module version, context and the `.module_el8…` dist. Dependencies the template leaves without a stream (`perl: []`) must be given one (`dependency_streams=["perl:5.26"]`, one build per stream) — the tool refuses otherwise instead of producing a build that fails with `missing groups or modules: perl:`.
 - **Sign builds** — create sign tasks with a chosen key.
 - **List sign keys** — see available keys with IDs and platform mappings.
@@ -150,6 +150,9 @@ albs create-build AlmaLinux-10 https://example.com/pkg.src.rpm \
 albs create-build AlmaLinux-8 bash --branch c9s \
     --add-platform AlmaLinux-9
 
+# Mix git refs in one build: a8-stream-2.4 by default, mod_http2 from its c8 branch
+albs create-build AlmaLinux-8 httpd mod_http2 --branch a8-stream-2.4 --package-ref mod_http2=c8
+
 # Build from an external Git repo (e.g. GitHub)
 albs create-build AlmaLinux-10 \
     --git-url https://github.com/ykohut/leapp-data.git \
@@ -227,7 +230,7 @@ Run `albs --help` or `albs <command> --help` for full usage.
 | Tool | Description |
 |---|---|
 | `get_sign_keys` | List sign keys: ID, name, GPG keyid, active status, platform mappings |
-| `create_build` | Create a build: packages or custom Git URLs + platform(s) + branch/tag/srpm, with all mock options |
+| `create_build` | Create a build: packages or custom Git URLs + platform(s) + branch/tag/srpm, with all mock options. `package_refs` (`mod_http2=c8`) gives single packages their own branch or tag (checked in git) over the build's `branch` |
 | `create_module_build` | Create a module build: module repo + branch (`c8-stream-1.641`) + platform + `dependency_streams` (`perl:5.26`); payload as the web UI sends it. `component_refs` (`php=a8-stream-7.4`) builds a component from another branch/tag than the preview's (checked in git) and forces it over ALBS's "reuse" |
 | `sign_build` | Create a sign task for a build with a chosen key |
 | `create_release_plan` | Create a *scheduled* release plan for a build + platform + product. **Never performs the actual release** — only the plan |
@@ -308,13 +311,19 @@ For external Git repos (e.g. GitHub), use `git_urls`:
 create_build(git_urls=["https://github.com/ykohut/leapp-data.git"], platform="AlmaLinux-10", branch="devel-ng-0.23.0")
 ```
 
+Packages from different git refs go into one build with `package_refs` — `branch` stays the default ref of every package, an entry `"package=ref"` overrides it for one package (a branch or a tag; `package` is a name from `packages`, or a `git_urls` URL or its repo name):
+```
+create_build(packages=["httpd", "mod_http2"], platform="AlmaLinux-8", branch="a8-stream-2.4", package_refs=["mod_http2=c8"])
+```
+Each ref of a `git.almalinux.org` repo is looked up there: a branch is sent with `ref_type` branch, a tag with `ref_type` tag, and a ref that is neither fails the call before anything is created (refs of other hosts are sent unchecked, as a branch). When every package has its own ref, `branch` can be omitted. An entry for a package not in the build, a malformed entry or two refs for one package are errors. Not with `from_srpm`. build_configs (below) are matched with each package's own ref.
+
 Architectures default to each platform's full list, except opt-in arches: **riscv64 on AlmaLinux-10 is not built by default**. It stays a valid arch — to build it, pass the arches explicitly, e.g. `arch_list=["i686", "x86_64", "x86_64_v2", "aarch64", "ppc64le", "s390x", "riscv64"]` (CLI: repeat `--arch`). `get_platforms` marks opt-in arches, and the `create_build` result notes which ones were left out. The opt-in list lives in `OPT_IN_ARCHES` in `constants.py`. When `arch_list` is specified with multiple platforms, it is validated against each platform individually.
 
 ### Per-package build configs
 
 Before creating a build, `create_build` reads `build_configs.json` from [git.almalinux.org/almalinux/build_configs](https://git.almalinux.org/almalinux/build_configs) — the same per-package overrides releng-monitoring applies to its builds — and applies the entry of every package:
 
-- the branch it is matched with is the build's `branch`, the branch of an `imports/<branch>/…` / `changed/<branch>/…` tag, or `almalinux-epel-10` / `kitten-epel-10` for EPEL SRPMs (the most specific fnmatch pattern wins);
+- the branch it is matched with is the package's own `package_refs` ref (a branch, or the branch of an `imports/<branch>/…` / `changed/<branch>/…` tag), else the build's `branch`, the branch of an `imports/<branch>/…` / `changed/<branch>/…` tag, or `almalinux-epel-10` / `kitten-epel-10` for EPEL SRPMs (the most specific fnmatch pattern wins);
 - `platform_flavors` are added to the build's flavors, `secure_boot` turns Secure Boot on, `linked_builds` are added to the linked builds, and `mock_options` (definitions, module_enable, yum_exclude, with/without, target_arch) go to the package's task;
 - packages needing different flavors or Secure Boot are split into separate builds, so one call may return several build IDs;
 - what you pass explicitly wins: `nosecureboot` drops a config's Secure Boot, and a `definitions` key you pass is not overridden;
@@ -427,10 +436,10 @@ The preview adds a `NOTE` when Red Hat does not tie one of the given CVEs to the
 ```bash
 pip install -e ".[test]"
 
-# Unit tests (no network, 437 tests)
+# Unit tests (no network, 473 tests)
 pytest tests/test_client_unit.py tests/test_server_unit.py tests/test_cli_unit.py -v
 
-# Integration tests (hits real ALBS API, read-only, 41 tests)
+# Integration tests (hits real ALBS API and git.almalinux.org, read-only, 42 tests)
 pytest tests/test_integration.py -v
 
 # All tests

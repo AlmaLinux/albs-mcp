@@ -136,6 +136,7 @@ def _cmd_create_build(args: argparse.Namespace) -> None:
         modules=args.module or None,
         independent_tasks=args.independent_tasks,
         use_build_configs=not args.no_build_configs,
+        package_refs=args.package_ref or None,
     ))
 
 
@@ -404,7 +405,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--git-url", action="append", default=[],
         help="Custom Git repo URL (repeat for multiple). Use for repos outside git.almalinux.org.",
     )
-    p.add_argument("--branch", default=None, help="Git branch (e.g. c9s, c10s).")
+    p.add_argument(
+        "--branch", default=None,
+        help="Git branch (e.g. c9s, c10s): the ref of every package without --package-ref.",
+    )
+    p.add_argument(
+        "--package-ref", action="append", default=[],
+        help='Own git branch or tag of one package, "package=ref", e.g. "mod_http2=c8" '
+             '(repeat). Checked on git.almalinux.org.',
+    )
     p.add_argument("--from-tag", action="store_true", help="Build from git tags.")
     p.add_argument("--from-srpm", action="store_true", help="Build from SRPM URLs.")
     p.add_argument(

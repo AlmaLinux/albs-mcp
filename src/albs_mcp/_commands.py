@@ -18,10 +18,13 @@ import httpx
 
 from .client import (
     ALBSClient,
+    check_build_refs,
     get_completed_task_ids,
     get_whole_package_task_ids,
+    is_almalinux_git,
     match_build_config,
     opt_in_arches,
+    package_git_url,
     srpm_package_name,
     tag_branch,
 )
@@ -54,6 +57,7 @@ from .constants import (
     LOG_SEARCH_BEFORE,
     LOG_SEARCH_MAX_MATCHES,
     MODULES_GIT_BASE,
+    REF_TYPE_BRANCH,
     RELEASE_STATUS,
     RH_ADVISORY_ID_PATTERN,
     RH_ADVISORY_TITLE_PREFIX,
@@ -733,6 +737,7 @@ async def create_build(
     modules: list[str] | None = None,
     independent_tasks: bool = False,
     use_build_configs: bool = True,
+    package_refs: list[str] | None = None,
 ) -> str:
     all_platforms: list[str] = []
     if platform:
@@ -816,7 +821,27 @@ async def create_build(
             "(packages build in parallel, not sequentially)"
         )
 
+    keys = [next(iter(p)) for p in pkg_dicts]
+    try:
+        raw_refs = _parse_package_refs(package_refs or [], keys)
+        check_build_refs(
+            keys, branch=branch, from_tag=from_tag, from_srpm=from_srpm,
+            package_refs=raw_refs,
+        )
+    except ValueError as e:
+        return f"Error: {e}"
+
     client = _get_client()
+    refs: dict[str, tuple[str, int]] = {}
+    if raw_refs:
+        try:
+            refs = await client.resolve_package_refs(raw_refs)
+        except ValueError as e:
+            return f"Error: {e}"
+        except Exception as e:
+            return _api_error("checking package git refs", e)
+        notes.append(_package_refs_note(refs, branch=branch, from_tag=from_tag))
+
     groups: list[dict] = [{
         "packages": pkg_dicts,
         "flavors": flavors,
@@ -835,7 +860,7 @@ async def create_build(
                 branch=branch, from_tag=from_tag, from_srpm=from_srpm,
                 flavors=flavors, secureboot=secureboot,
                 nosecureboot=nosecureboot, linked_builds=linked_builds,
-                definitions=defs,
+                definitions=defs, package_refs=refs,
             )
         except ValueError as e:
             return f"Error: {e}"
@@ -878,6 +903,9 @@ async def create_build(
                 add_epel_dist=add_epel_dist,
                 independent_tasks=independent_tasks,
                 task_mock_options=group["task_mock_options"],
+                package_refs={
+                    k: refs[k] for k in _group_names(group) if k in refs
+                } or None,
             )
         except Exception as e:
             error = _api_error("creating build", e)
@@ -913,6 +941,58 @@ async def create_build(
         for note in notes:
             lines.append(f"  • {note}")
     return "\n".join(lines)
+
+
+def _parse_package_refs(specs: list[str], keys: list[str]) -> dict[str, str]:
+    """``{package key: git ref}`` from ``"package=ref"`` specs.
+
+    *package* is a package as given in packages / git_urls, or the repo name
+    of a git_urls URL. A name matching no package is kept as given, for
+    check_build_refs to report; a malformed spec, a repo name shared by two
+    URLs or two refs for one package fail.
+    """
+    by_repo: dict[str, list[str]] = {}
+    for key in keys:
+        by_repo.setdefault(_config_package_name(key, False), []).append(key)
+    refs: dict[str, str] = {}
+    for spec in specs:
+        name, sep, ref = spec.partition("=")
+        name, ref = name.strip(), ref.strip()
+        if not sep or not name or not ref:
+            raise ValueError(
+                f"Package ref {spec!r} must be in 'package=ref' form "
+                f"(a branch or tag), e.g. 'mod_http2=c8'."
+            )
+        matched = [name] if name in keys else by_repo.get(name, [name])
+        if len(matched) > 1:
+            raise ValueError(
+                f"Package ref {spec!r}: '{name}' matches several git_urls "
+                f"({', '.join(matched)}); use the full URL as the name."
+            )
+        key = matched[0]
+        if refs.get(key, ref) != ref:
+            raise ValueError(
+                f"Two refs given for package '{name}': {refs[key]} and {ref}."
+            )
+        refs[key] = ref
+    return refs
+
+
+def _package_refs_note(
+    refs: dict[str, tuple[str, int]], *, branch: str | None, from_tag: bool
+) -> str:
+    """The "Applied settings" line listing each package's own git ref."""
+    items = []
+    for key, (ref, ref_type) in refs.items():
+        kind = "branch" if ref_type == REF_TYPE_BRANCH else "tag"
+        if not is_almalinux_git(package_git_url(key)):
+            kind += ", not checked: outside git.almalinux.org"
+        items.append(f"{key} → {ref} ({kind})")
+    rest = (
+        f"; other packages: branch {branch}" if branch
+        else "; other packages: their tags" if from_tag else ""
+    )
+    return f"Per-package git refs: {', '.join(items)}{rest}"
 
 
 def _group_names(group: dict) -> list[str]:
@@ -962,13 +1042,19 @@ def _config_branch(
     from_tag: bool,
     from_srpm: bool,
     flavors: list[str] | None,
+    package_ref: tuple[str, int] | None = None,
 ) -> str | None:
     """Branch a package is matched with in build_configs; None if unknown.
 
-    A branch build uses its branch; a tag build the branch of an
-    ``imports/``/``changed/`` tag; an EPEL SRPM build the platform's EPEL
-    branch (``almalinux-epel-10``). Any other SRPM or tag has none.
+    A package with its own ref (*package_ref*) uses it: the branch, or the
+    branch of an ``imports/``/``changed/`` tag. Otherwise a branch build uses
+    its branch; a tag build the branch of an ``imports/``/``changed/`` tag;
+    an EPEL SRPM build the platform's EPEL branch (``almalinux-epel-10``).
+    Any other SRPM or tag has none.
     """
+    if package_ref:
+        own_ref, ref_type = package_ref
+        return own_ref if ref_type == REF_TYPE_BRANCH else tag_branch(own_ref)
     if from_srpm:
         epel_flavors = EPEL_PLATFORM_FLAVORS.get(platform, [])
         is_epel = EPEL_URL_PATTERN in key or any(
@@ -994,8 +1080,11 @@ def _apply_build_configs(
     nosecureboot: bool,
     linked_builds: list[int] | None,
     definitions: dict | None,
+    package_refs: dict[str, tuple[str, int]] | None = None,
 ) -> list[dict]:
     """Split *pkg_dicts* into builds with their build_configs overrides applied.
+
+    A package listed in *package_refs* is matched by its own ref.
 
     Packages whose overrides need other build-level settings (extra flavors,
     Secure Boot) go into builds of their own; every build gets the caller's
@@ -1015,6 +1104,7 @@ def _apply_build_configs(
                 br = _config_branch(
                     key, ref, plat, branch=branch, from_tag=from_tag,
                     from_srpm=from_srpm, flavors=flavors,
+                    package_ref=(package_refs or {}).get(key),
                 )
                 if br is not None:
                     matches[plat] = (br, match_build_config(configs, name, br))

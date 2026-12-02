@@ -3322,3 +3322,235 @@ async def test_create_module_build_tool_registered():
     assert "create_module_build" in tools
     props = tools["create_module_build"].input_schema["properties"]
     assert "dependency_streams" in props
+
+
+# ── create_build: per-package git refs ────────────────────────────────
+
+def _resolving(client, refs: dict[str, tuple[str, int]] | None = None):
+    """resolve_package_refs answering *refs*, or every ref as a branch."""
+    async def resolve(raw):
+        return refs if refs is not None else {k: (v, 1) for k, v in raw.items()}
+    client.resolve_package_refs = AsyncMock(side_effect=resolve)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_mixed_a8_c8(mock_client):
+    _resolving(mock_client)
+    result = await create_build(
+        packages=["httpd", "mod_http2", "apr"], platform="AlmaLinux-8",
+        branch="a8", package_refs=["httpd=c8", "apr = c8"],
+    )
+    assert "Build created successfully" in result
+    mock_client.resolve_package_refs.assert_awaited_once_with(
+        {"httpd": "c8", "apr": "c8"}
+    )
+    kw = mock_client.create_build.call_args[1]
+    assert kw["branch"] == "a8"
+    assert kw["package_refs"] == {"httpd": ("c8", 1), "apr": ("c8", 1)}
+    assert (
+        "Per-package git refs: httpd → c8 (branch), apr → c8 (branch); "
+        "other packages: branch a8" in result
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_tag_noted(mock_client):
+    tag = "imports/c8/httpd-2.4.37-65.el8"
+    _resolving(mock_client, {"httpd": (tag, 2)})
+    result = await create_build(
+        packages=["httpd", "mod_http2"], platform="AlmaLinux-8",
+        branch="a8", package_refs=[f"httpd={tag}"],
+    )
+    assert f"httpd → {tag} (tag)" in result
+    assert mock_client.create_build.call_args[1]["package_refs"] == {"httpd": (tag, 2)}
+
+
+@pytest.mark.asyncio
+async def test_create_build_without_package_refs_unchanged(mock_client):
+    """Backward compatible: no package_refs — no lookup, none passed on."""
+    mock_client.resolve_package_refs = AsyncMock()
+    result = await create_build(packages=["bash"], platform="AlmaLinux-9", branch="c9s")
+    assert "Build created successfully" in result
+    assert "Per-package" not in result
+    mock_client.resolve_package_refs.assert_not_called()
+    kw = mock_client.create_build.call_args[1]
+    assert kw["package_refs"] is None
+    assert kw["branch"] == "c9s"
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_all_packages_no_branch(mock_client):
+    _resolving(mock_client)
+    result = await create_build(
+        packages=["httpd", "mod_http2"], platform="AlmaLinux-8",
+        package_refs=["httpd=c8", "mod_http2=a8"],
+    )
+    assert "Build created successfully" in result
+    assert "other packages" not in result
+    kw = mock_client.create_build.call_args[1]
+    assert kw["branch"] is None
+    assert kw["package_refs"] == {"httpd": ("c8", 1), "mod_http2": ("a8", 1)}
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_partial_no_branch(mock_client):
+    _resolving(mock_client)
+    result = await create_build(
+        packages=["httpd", "mod_http2"], platform="AlmaLinux-8",
+        package_refs=["httpd=c8"],
+    )
+    assert result.startswith("Error")
+    assert "No git ref for: mod_http2" in result
+    mock_client.resolve_package_refs.assert_not_called()
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_no_branch_no_refs_fails_before_any_call(mock_client):
+    result = await create_build(packages=["bash"], platform="AlmaLinux-9")
+    assert result == "Error: At least one of branch, from_tag, or from_srpm must be set"
+    mock_client.get_build_configs.assert_not_called()
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_unknown_package(mock_client):
+    _resolving(mock_client)
+    result = await create_build(
+        packages=["httpd"], platform="AlmaLinux-8", branch="a8",
+        package_refs=["nginx=c8"],
+    )
+    assert result.startswith("Error")
+    assert "not in this build: nginx. Packages: httpd" in result
+    mock_client.resolve_package_refs.assert_not_called()
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.parametrize("spec", ["httpd", "httpd=", "=c8", " = "])
+@pytest.mark.asyncio
+async def test_create_build_package_refs_malformed(mock_client, spec):
+    _resolving(mock_client)
+    result = await create_build(
+        packages=["httpd"], platform="AlmaLinux-8", branch="a8",
+        package_refs=[spec],
+    )
+    assert result.startswith("Error: Package ref")
+    assert "'package=ref' form" in result
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_conflicting(mock_client):
+    _resolving(mock_client)
+    result = await create_build(
+        packages=["httpd"], platform="AlmaLinux-8", branch="a8",
+        package_refs=["httpd=c8", "httpd=a8"],
+    )
+    assert "Two refs given for package 'httpd': c8 and a8" in result
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_not_with_srpm(mock_client):
+    _resolving(mock_client)
+    srpm = "https://example.com/httpd-2.4.37-65.el8.src.rpm"
+    result = await create_build(
+        packages=[srpm], platform="AlmaLinux-8", from_srpm=True,
+        package_refs=[f"{srpm}=c8"],
+    )
+    assert "cannot be used with from_srpm" in result
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_missing_in_git(mock_client):
+    mock_client.resolve_package_refs = AsyncMock(side_effect=ValueError(
+        "Git ref does not exist on git.almalinux.org (no such branch or tag): "
+        "https://git.almalinux.org/rpms/httpd.git c8-typo."
+    ))
+    result = await create_build(
+        packages=["httpd"], platform="AlmaLinux-8", branch="a8",
+        package_refs=["httpd=c8-typo"],
+    )
+    assert result.startswith("Error: Git ref does not exist")
+    assert "httpd.git c8-typo" in result
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_lookup_network_error(mock_client):
+    mock_client.resolve_package_refs = AsyncMock(
+        side_effect=httpx.ConnectError("boom")
+    )
+    result = await create_build(
+        packages=["httpd"], platform="AlmaLinux-8", branch="a8",
+        package_refs=["httpd=c8"],
+    )
+    assert result == (
+        "Error: could not reach ALBS during checking package git refs (network error)."
+    )
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_git_url_by_repo_name(mock_client):
+    _resolving(mock_client)
+    url = "https://github.com/u/leapp-data.git"
+    await create_build(
+        git_urls=[url], packages=["bash"], platform="AlmaLinux-10",
+        branch="a10s", package_refs=["leapp-data=devel"],
+    )
+    mock_client.resolve_package_refs.assert_awaited_once_with({url: "devel"})
+    assert mock_client.create_build.call_args[1]["package_refs"] == {url: ("devel", 1)}
+
+
+@pytest.mark.asyncio
+async def test_create_build_package_refs_ambiguous_repo_name(mock_client):
+    _resolving(mock_client)
+    result = await create_build(
+        git_urls=["https://github.com/a/tool.git", "https://github.com/b/tool.git"],
+        platform="AlmaLinux-10", branch="main", package_refs=["tool=dev"],
+    )
+    assert "matches several git_urls" in result
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_build_configs_matched_by_package_ref(bc_client):
+    """build_configs see each package's own branch; refs follow its build."""
+    _resolving(bc_client)
+    result = await create_build(
+        packages=["bash", "kernel"], platform="AlmaLinux-9", branch="c9s",
+        package_refs=["kernel=a9"],
+    )
+    assert bc_client.create_build.await_count == 2
+    first, second = (c[1] for c in bc_client.create_build.call_args_list)
+    assert first["packages"] == [{"bash": "None"}]
+    assert first["package_refs"] is None
+    assert first["secureboot"] is False
+    assert second["packages"] == [{"kernel": "None"}]
+    assert second["package_refs"] == {"kernel": ("a9", 1)}
+    assert second["secureboot"] is True
+    assert "build_configs: kernel (branch a9, pattern 'a*'): secure_boot" in result
+
+
+@pytest.mark.asyncio
+async def test_build_configs_matched_by_package_tag_ref(bc_client):
+    tag = "imports/c8/sssd-2.9.4-5.el8"
+    _resolving(bc_client, {"sssd": (tag, 2)})
+    result = await create_build(
+        packages=["sssd", "bash"], platform="AlmaLinux-8", branch="a8-beta",
+        package_refs=[f"sssd={tag}"],
+    )
+    kw = bc_client.create_build.call_args[1]
+    assert kw["task_mock_options"] == {"sssd": {"module_enable": ["idm:DL1"]}}
+    assert "build_configs: sssd (branch c8, pattern 'c8')" in result
+
+
+@pytest.mark.asyncio
+async def test_create_build_tool_schema_has_package_refs():
+    tools = {t.name: t for t in await mcp.list_tools()}
+    props = tools["create_build"].input_schema["properties"]
+    assert "package_refs" in props
+    assert "mod_http2=c8" in tools["create_build"].description

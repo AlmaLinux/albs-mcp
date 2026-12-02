@@ -488,3 +488,18 @@ async def test_preview_errata_flags_existing_rhsa_advisory(client):
         "already covers CVE-2026-109618, CVE-2026-109619" in result
     )
     assert "php:7.4 security update" in result
+
+
+# ── Per-package git refs (git.almalinux.org, read-only) ───────────────
+
+@pytest.mark.asyncio
+async def test_resolve_package_refs_branch_and_tag(client):
+    """Branch vs tag is told apart by gitea; a missing ref fails."""
+    refs = await client.resolve_package_refs({
+        "httpd": "a8-stream-2.4",
+        "mod_http2": "imports/c8-stream-2.4/mod_http2-1.15.7-10.el8.5",
+    })
+    assert refs["httpd"] == ("a8-stream-2.4", 1)
+    assert refs["mod_http2"][1] == 2
+    with pytest.raises(ValueError, match="rpms/httpd.git c8-no-such-branch"):
+        await client.resolve_package_refs({"httpd": "c8-no-such-branch"})

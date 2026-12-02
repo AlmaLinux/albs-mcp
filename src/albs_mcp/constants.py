@@ -2,11 +2,18 @@ ALBS_URL = "https://build.almalinux.org"
 ALBS_API = f"{ALBS_URL}/api/v1"
 ALBS_LOGS_BASE = f"{ALBS_URL}/pulp/content/build_logs"
 
+# Package git repos: create_build builds packages/<name> from rpms/<name>.git.
+RPMS_GIT_BASE = "https://git.almalinux.org/rpms"
 # Module git repos (modules.yaml per branch, e.g. c8-stream-1.641) — what the
 # ALBS UI lists under /projects/alma/modularity.
 MODULES_GIT_BASE = "https://git.almalinux.org/modules"
 # Gitea API of git.almalinux.org (public reads: branches, tags).
-GIT_API = "https://git.almalinux.org/api/v1"
+GIT_HOST = "git.almalinux.org"
+GIT_API = f"https://{GIT_HOST}/api/v1"
+# ALBS build task ref_type (BuildTaskRefType in albs-web-server).
+REF_TYPE_BRANCH = 1
+REF_TYPE_TAG = 2
+REF_TYPE_SRPM = 3
 # /builds/get_module_preview/ queries gitea + beholder per component; slow.
 MODULE_PREVIEW_TIMEOUT = 120.0
 

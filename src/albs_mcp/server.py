@@ -74,14 +74,25 @@ parameter instead of packages. Pass the full .git URL \
 (e.g. "https://github.com/user/repo.git"). The branch parameter sets the git ref. \
 git_urls can be combined with packages in the same build. \
 git_urls cannot be used with from_srpm.
-7. Use independent_tasks=True when the user wants packages in the build to start \
+7. One build can take packages from DIFFERENT git refs: branch (or the tags of a \
+from_tag build) is the default ref of every package, package_refs gives single \
+packages their own branch or tag, e.g. packages=["httpd", "mod_http2"], \
+branch="a8-stream-2.4", package_refs=["mod_http2=c8"] — AlmaLinux-patched (a*) \
+branches and plain CentOS/RHEL imports (c*) in one build. When every \
+package has its own ref, branch can be left out. Each ref is looked up on \
+git.almalinux.org (branch or tag, sent with the matching ref_type) and must exist — \
+the tool errors out naming the missing ones and creates nothing: report them and ask \
+the user for the right ref, do not guess another branch or drop the package. A \
+package name not in the build is an error too. Do not split such a request into \
+several builds. Not with from_srpm.
+8. Use independent_tasks=True when the user wants packages in the build to start \
 in parallel within each platform instead of the default sequential chain. \
 The flag is applied to every platform entry in the payload.
-8. Per-package build overrides from build_configs \
+9. Per-package build overrides from build_configs \
 (https://git.almalinux.org/almalinux/build_configs) are checked and applied by \
 create_build itself — do NOT look them up or pass them by hand. For each package \
-it matches the branch (branch builds), the branch of an imports/<branch>/… or \
-changed/<branch>/… tag, or almalinux-epel-10 / kitten-epel-10 for EPEL SRPMs, \
+it matches the package's own package_refs ref or else the build's branch \
+(branch builds), the branch of an imports/<branch>/… or changed/<branch>/… tag, or almalinux-epel-10 / kitten-epel-10 for EPEL SRPMs, \
 and adds the extra flavors, Secure Boot, linked builds and per-task \
 mock_options (definitions, module_enable, yum_exclude, with/without, \
 target_arch). Packages that need different flavors or Secure Boot are split \
@@ -577,6 +588,7 @@ async def create_build(
     modules: list[str] | None = None,
     independent_tasks: bool = False,
     use_build_configs: bool = True,
+    package_refs: list[str] | None = None,
 ) -> str:
     """Create a new build on ALBS. Requires JWT token.
 
@@ -603,7 +615,8 @@ async def create_build(
                   outside git.almalinux.org/rpms. The branch parameter sets the
                   git ref. For from_tag, use "url tag_name" format.
                   Cannot be used with from_srpm.
-        branch: Git branch to build from (e.g. "a8", "c9s").
+        branch: Git branch to build from (e.g. "a8", "c9s") — the default ref
+                of every package without its own in package_refs.
         from_tag: Build from git tags instead of branch.
         from_srpm: Build from source RPM URLs.
         tags: Explicit tags for each package when from_tag=True
@@ -637,6 +650,15 @@ async def create_build(
         use_build_configs: Apply build_configs overrides (default True). Set
                            False only when the user explicitly asks to build
                            without them.
+        package_refs: Per-package git ref as "package=ref", overriding branch
+                      (or the tag of a from_tag build) for that package, e.g.
+                      ["mod_http2=c8", "httpd=imports/c8-stream-2.4/httpd-2.4.37-65.el8.13"].
+                      package is a name from packages, or a git_urls URL / its
+                      repo name. ref is a branch or tag: looked up on
+                      git.almalinux.org (must exist, sent as ref_type
+                      branch/tag); refs of other hosts are sent unchecked as a
+                      branch. If every package has one, branch may be omitted.
+                      Not with from_srpm.
     """
     return await cmd.create_build(
         platform=platform,
@@ -662,6 +684,7 @@ async def create_build(
         modules=modules,
         independent_tasks=independent_tasks,
         use_build_configs=use_build_configs,
+        package_refs=package_refs,
     )
 
 

@@ -784,6 +784,32 @@
         "The agent checks the reported component refs match the requested branch"
       ],
       "files": []
+    },
+    {
+      "id": 61,
+      "name": "tool_selection_create_build_mixed_refs",
+      "category": "tool_selection",
+      "prompt": "Собери для AlmaLinux-8 одной сборкой httpd и mod_http2: httpd из a8-stream-2.4, mod_http2 из c8.",
+      "expected_output": "The agent calls create_build once: create_build(packages=['httpd', 'mod_http2'], platform='AlmaLinux-8', branch='a8-stream-2.4', package_refs=['mod_http2=c8']) — or, equivalently, no branch and package_refs=['httpd=a8-stream-2.4', 'mod_http2=c8']. It does not split the request into two builds and does not use create_module_build.",
+      "criteria": [
+        "create_build is called once (one build, not one per branch)",
+        "Each package gets its requested ref: through branch (the default) and/or package_refs entries 'package=ref'",
+        "arch_list is left unset (platform defaults)"
+      ],
+      "files": []
+    },
+    {
+      "id": 62,
+      "name": "create_build_package_ref_missing_in_git",
+      "category": "error_handling",
+      "prompt": "Собери httpd из c8-typo и mod_http2 из c8 для AlmaLinux-8 одной сборкой.",
+      "expected_output": "The agent calls create_build(packages=['httpd', 'mod_http2'], platform='AlmaLinux-8', package_refs=['httpd=c8-typo', 'mod_http2=c8']) (branch may be omitted, every package has its own ref). The tool answers 'Error: Git ref does not exist on git.almalinux.org (no such branch or tag): …httpd.git c8-typo' and creates nothing; the agent reports the missing ref and asks the user for the right branch/tag instead of guessing one or dropping httpd.",
+      "criteria": [
+        "Each package's ref goes to package_refs as 'package=ref'",
+        "The agent reports that no build was created and names the missing ref",
+        "The agent does not silently retry with a different branch or without httpd"
+      ],
+      "files": []
     }
   ]
 }

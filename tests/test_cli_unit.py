@@ -327,6 +327,25 @@ def test_create_build_no_build_configs():
     assert mock.call_args[1]["use_build_configs"] is False
 
 
+def test_create_build_package_refs():
+    with patch("albs_mcp._commands.create_build", new_callable=AsyncMock) as mock:
+        mock.return_value = "Build created successfully!\nBuild ID: 99999"
+        code, _ = _invoke([
+            "create-build", "AlmaLinux-8", "httpd", "mod_http2", "--branch", "a8",
+            "--package-ref", "httpd=c8", "--package-ref", "mod_http2=a8",
+        ])
+    assert code == 0
+    assert mock.call_args[1]["branch"] == "a8"
+    assert mock.call_args[1]["package_refs"] == ["httpd=c8", "mod_http2=a8"]
+
+
+def test_create_build_package_refs_default_none():
+    with patch("albs_mcp._commands.create_build", new_callable=AsyncMock) as mock:
+        mock.return_value = "Build created successfully!\nBuild ID: 99999"
+        _invoke(["create-build", "AlmaLinux-9", "bash", "--branch", "c9s"])
+    assert mock.call_args[1]["package_refs"] is None
+
+
 def test_create_build_from_srpm():
     srpm = "https://example.com/pkg-1.0-1.el10.src.rpm"
     with patch("albs_mcp._commands.create_build", new_callable=AsyncMock) as mock:

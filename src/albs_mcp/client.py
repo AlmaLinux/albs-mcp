@@ -98,9 +98,14 @@ def _extend_hunk(hunk: list[LogLine], block: list[LogLine]) -> None:
 
 
 def extract_el_version(pkg_name: str) -> str | None:
-    """Extract .elN suffix from a package name/tag/URL (e.g. '.el10' from '...-0.16-5.el10')."""
+    """The .elN / .elN_M dist of a package name/tag/URL, None if it has none.
+
+    Only the dist itself, without what the release has after it:
+    ``...-0.16-5.el10`` → ``.el10``, ``python3.13-3.13.18-1.el10_3.1.src.rpm``
+    → ``.el10_3`` (not ``.el10_3.1``).
+    """
     cleaned = pkg_name.replace(".src.rpm", "").split("-")[-1]
-    match = re.search(r"\.el\d{1,2}[^-]*", cleaned)
+    match = re.search(r"\.el\d+(?:_\d+)?", cleaned)
     return match.group(0) if match else None
 
 

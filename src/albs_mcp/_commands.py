@@ -39,7 +39,9 @@ from .constants import (
     BUILD_TASK_STATUS_BY_NAME,
     CVE_ID_PATTERN,
     EPEL_BUILD_CONFIGS_BRANCH,
+    EPEL_DEFAULT_ARCH,
     EPEL_PLATFORM_FLAVORS,
+    EPEL_PLATFORM_VERSION,
     EPEL_URL_PATTERN,
     ERRATA_DEBRAND_PATTERNS,
     ERRATA_DESCRIPTION_FOOTER,
@@ -724,7 +726,7 @@ async def create_build(
     tags: list[str] | None = None,
     arch_list: list[str] | None = None,
     skip_tests: bool = False,
-    add_epel_dist: bool = False,
+    add_epel_dist: bool | None = None,
     beta: bool = False,
     secureboot: bool = False,
     nosecureboot: bool = False,
@@ -739,6 +741,12 @@ async def create_build(
     use_build_configs: bool = True,
     package_refs: list[str] | None = None,
 ) -> str:
+    """Create build(s) on ALBS; see the create_build MCP tool for the arguments.
+
+    None for flavors / arch_list / definitions / add_epel_dist means "not
+    given": a build of EPEL SRPMs then gets the EPEL defaults for it
+    (_epel_defaults); a value given, even an empty one, is used as is.
+    """
     all_platforms: list[str] = []
     if platform:
         all_platforms.append(platform)
@@ -798,6 +806,15 @@ async def create_build(
     excl = excludes.split() if excludes else None
     notes: list[str] = []
 
+    try:
+        flavors, arch_list, epel_defs, add_epel_dist = _epel_defaults(
+            [p.strip() for p in packages or []], all_platforms, notes,
+            from_srpm=from_srpm, flavors=flavors, arch_list=arch_list,
+            definitions=defs, add_epel_dist=add_epel_dist,
+        )
+    except ValueError as e:
+        return f"Error: {e}"
+
     if skip_tests:
         if defs is None:
             defs = {}
@@ -812,7 +829,7 @@ async def create_build(
             )
         notes.append(
             "add-epel-dist: per-task dist definition "
-            "(.elN.alma_altarch) from package name"
+            "(.elN / .elN_M + .alma_altarch) from package name"
         )
 
     if independent_tasks:
@@ -894,7 +911,7 @@ async def create_build(
                 secureboot=group["secureboot"],
                 nosecureboot=nosecureboot,
                 excludes=excl,
-                definitions=defs,
+                definitions={**epel_defs, **(defs or {})} or None,
                 linked_builds=group["linked_builds"],
                 additional_flavors=group["flavors"],
                 with_opts=with_opts,
@@ -941,6 +958,110 @@ async def create_build(
         for note in notes:
             lines.append(f"  • {note}")
     return "\n".join(lines)
+
+
+def _epel_defaults(
+    packages: list[str],
+    platforms: list[str],
+    notes: list[str],
+    *,
+    from_srpm: bool,
+    flavors: list[str] | None,
+    arch_list: list[str] | None,
+    definitions: dict | None,
+    add_epel_dist: bool | None,
+) -> tuple[list[str] | None, list[str] | None, dict[str, str], bool]:
+    """``(flavors, arch_list, extra definitions, add_epel_dist)`` of a build.
+
+    A build of EPEL SRPMs (URL containing EPEL_URL_PATTERN) gets what the
+    caller left as None: the platform's EPEL flavors, arch_list x86_64_v2,
+    the definition ``epel=<N>`` (unless *definitions* has ``epel``) and
+    add_epel_dist=True. Given values win, even empty ones. Any other build
+    gets its arguments back unchanged (add_epel_dist None → False).
+
+    Fails on what it cannot build right: an EPEL URL without from_srpm, EPEL
+    and non-EPEL SRPMs in one build, a platform without EPEL defaults when
+    one is needed, platforms whose EPEL flavors / version differ. Appends
+    what was applied to *notes*.
+    """
+    epel = [p for p in packages if EPEL_URL_PATTERN in p]
+    if not epel:
+        return flavors, arch_list, {}, bool(add_epel_dist)
+    if not from_srpm:
+        raise ValueError(
+            f"EPEL SRPM URL(s) need from_srpm=True: {', '.join(epel)}."
+        )
+    other = [p for p in packages if p not in epel]
+    if other:
+        raise ValueError(
+            f"EPEL and non-EPEL SRPMs cannot be built together: the EPEL "
+            f"defaults (flavors, {', '.join(EPEL_DEFAULT_ARCH)}, epel "
+            f"definition, add-epel-dist) would apply to all of them. "
+            f"Non-EPEL: {', '.join(other)}. Create separate builds."
+        )
+
+    applied: list[str] = []
+    kept: list[str] = []
+    need_version = "epel" not in (definitions or {})
+    if flavors is None or need_version:
+        unknown = [p for p in platforms if p not in EPEL_PLATFORM_FLAVORS]
+        if unknown:
+            raise ValueError(
+                f"No EPEL defaults for platform(s) {', '.join(unknown)} — "
+                f"they are known for {', '.join(EPEL_PLATFORM_FLAVORS)}. "
+                f"To build EPEL SRPMs there, pass flavors and definitions "
+                f'{{"epel": "<N>"}} explicitly.'
+            )
+
+    if flavors is None:
+        sets = {tuple(EPEL_PLATFORM_FLAVORS[p]) for p in platforms}
+        if len(sets) > 1:
+            per_plat = "; ".join(
+                f"{p}: {', '.join(EPEL_PLATFORM_FLAVORS[p])}" for p in platforms
+            )
+            raise ValueError(
+                f"Platforms {', '.join(platforms)} use different EPEL flavors "
+                f"({per_plat}). Create one build per platform."
+            )
+        flavors = list(sets.pop())
+        applied.append(f"flavors {', '.join(flavors)}")
+    else:
+        note = f"flavors {', '.join(flavors) or '(none)'}"
+        if not any(f.startswith("EPEL") for f in flavors):
+            note += " — NO EPEL flavor, mock gets no EPEL repos"
+        kept.append(note)
+
+    if arch_list is None:
+        arch_list = list(EPEL_DEFAULT_ARCH)
+        applied.append(f"arch {', '.join(arch_list)}")
+    else:
+        kept.append(f"arch {', '.join(arch_list) or 'platform default'}")
+
+    extra: dict[str, str] = {}
+    if need_version:
+        versions = {EPEL_PLATFORM_VERSION[p] for p in platforms}
+        if len(versions) > 1:
+            raise ValueError(
+                f"Platforms {', '.join(platforms)} have different EPEL "
+                f"versions ({', '.join(sorted(versions))}). Create one build "
+                f"per platform."
+            )
+        extra["epel"] = versions.pop()
+        applied.append(f"definition epel={extra['epel']}")
+    else:
+        kept.append(f"definition epel={definitions['epel']}")
+
+    if add_epel_dist is None:
+        add_epel_dist = True
+        applied.append("add-epel-dist")
+    elif not add_epel_dist:
+        kept.append("add-epel-dist off")
+
+    line = f"EPEL build: {'; '.join(applied) or 'no defaults applied'}"
+    if kept:
+        line += f" (as given: {'; '.join(kept)})"
+    notes.append(line)
+    return flavors, arch_list, extra, add_epel_dist
 
 
 def _parse_package_refs(specs: list[str], keys: list[str]) -> dict[str, str]:

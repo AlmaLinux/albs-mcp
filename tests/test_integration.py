@@ -14,6 +14,9 @@ import pytest_asyncio
 from albs_mcp.client import ALBSClient, match_build_config
 from albs_mcp.constants import (
     EPEL_BUILD_CONFIGS_BRANCH,
+    EPEL_DEFAULT_ARCH,
+    EPEL_PLATFORM_FLAVORS,
+    EPEL_PLATFORM_VERSION,
     LOG_ERROR_PATTERN,
     LOG_MAX_RESULT_CHARS,
     OPT_IN_ARCHES,
@@ -99,6 +102,20 @@ async def test_epel_build_configs_platforms_exist(client):
     arches = await client.get_platform_arches()
     for platform in EPEL_BUILD_CONFIGS_BRANCH:
         assert platform in arches, f"{platform} not on ALBS"
+
+
+@pytest.mark.asyncio
+async def test_epel_default_platforms_and_arch_exist(client):
+    """Platforms with EPEL defaults exist and build the EPEL default arch.
+
+    (Flavor names need a JWT to list; they are checked by create_build.)
+    """
+    arches = await client.get_platform_arches()
+    assert set(EPEL_PLATFORM_FLAVORS) == set(EPEL_PLATFORM_VERSION)
+    for platform in EPEL_PLATFORM_FLAVORS:
+        assert platform in arches, f"{platform} not on ALBS"
+        for arch in EPEL_DEFAULT_ARCH:
+            assert arch in arches[platform], f"{arch} not in {platform} arches"
 
 
 @pytest.mark.asyncio

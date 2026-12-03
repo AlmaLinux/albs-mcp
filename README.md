@@ -142,9 +142,11 @@ albs search --project bash --page 2
 
 # Create a build (requires JWT)
 albs create-build AlmaLinux-9 bash --branch c9s
-albs create-build AlmaLinux-10 https://example.com/pkg.src.rpm \
-    --from-srpm --add-epel-dist --arch x86_64_v2 \
-    --flavor EPEL-10 --flavor EPEL-10_altarch
+# EPEL SRPM: EPEL flavors, x86_64_v2, epel=10 and add-epel-dist are applied
+# automatically (pass --flavor / --arch / --definitions / --no-add-epel-dist to override)
+albs create-build AlmaLinux-10 \
+    https://dl.fedoraproject.org/pub/epel/10/Everything/source/tree/Packages/h/htop-3.3.0-2.el10.src.rpm \
+    --from-srpm
 
 # Build on multiple platforms at once
 albs create-build AlmaLinux-8 bash --branch c9s \
@@ -319,6 +321,8 @@ Each ref of a `git.almalinux.org` repo is looked up there: a branch is sent with
 
 Architectures default to each platform's full list, except opt-in arches: **riscv64 on AlmaLinux-10 is not built by default**. It stays a valid arch — to build it, pass the arches explicitly, e.g. `arch_list=["i686", "x86_64", "x86_64_v2", "aarch64", "ppc64le", "s390x", "riscv64"]` (CLI: repeat `--arch`). `get_platforms` marks opt-in arches, and the `create_build` result notes which ones were left out. The opt-in list lives in `OPT_IN_ARCHES` in `constants.py`. When `arch_list` is specified with multiple platforms, it is validated against each platform individually.
 
+EPEL builds — `from_srpm` with SRPM URLs from `dl.fedoraproject.org/pub/epel` — get the settings almalinux-automation uses for EPEL-altarch, for each one the caller leaves unset: the platform's EPEL flavors (`AlmaLinux-10`: `EPEL-10`, `EPEL-10_altarch`; `AlmaLinux-Kitten-10`: `EPEL-10`, `EPEL-Kitten-10_altarch`), `arch_list=["x86_64_v2"]`, the mock definition `epel=10` (merged with `definitions`) and `add_epel_dist=True` — a per-task `dist=.elN_M.alma_altarch` from each SRPM's release, without what follows the dist (`1.el10_3.1` → `.el10_3`). Values passed explicitly win (`flavors` replaces the EPEL flavors; `add_epel_dist=False` / `--no-add-epel-dist` turns the dist off). EPEL URLs without `from_srpm`, EPEL and non-EPEL SRPMs in one build, a platform without EPEL defaults and platforms with different EPEL flavors are errors. The defaults live in `EPEL_PLATFORM_FLAVORS`, `EPEL_PLATFORM_VERSION` and `EPEL_DEFAULT_ARCH` in `constants.py`.
+
 ### Per-package build configs
 
 Before creating a build, `create_build` reads `build_configs.json` from [git.almalinux.org/almalinux/build_configs](https://git.almalinux.org/almalinux/build_configs) — the same per-package overrides releng-monitoring applies to its builds — and applies the entry of every package:
@@ -436,10 +440,10 @@ The preview adds a `NOTE` when Red Hat does not tie one of the given CVEs to the
 ```bash
 pip install -e ".[test]"
 
-# Unit tests (no network, 473 tests)
+# Unit tests (no network, 498 tests)
 pytest tests/test_client_unit.py tests/test_server_unit.py tests/test_cli_unit.py -v
 
-# Integration tests (hits real ALBS API and git.almalinux.org, read-only, 42 tests)
+# Integration tests (hits real ALBS API and git.almalinux.org, read-only, 43 tests)
 pytest tests/test_integration.py -v
 
 # All tests

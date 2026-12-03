@@ -364,6 +364,27 @@ def test_create_build_from_srpm():
     assert call_kw["flavors"] == ["EPEL-10", "EPEL-10_altarch"]
 
 
+def test_create_build_add_epel_dist_default_none():
+    """Unset --add-epel-dist is None, so create_build picks the EPEL default."""
+    with patch("albs_mcp._commands.create_build", new_callable=AsyncMock) as mock:
+        mock.return_value = "Build created successfully!"
+        _invoke(["create-build", "AlmaLinux-10", "https://x/pkg-1-1.el10.src.rpm", "--from-srpm"])
+    kw = mock.call_args[1]
+    assert kw["add_epel_dist"] is None
+    assert kw["arch_list"] is None
+    assert kw["flavors"] is None
+
+
+def test_create_build_no_add_epel_dist():
+    with patch("albs_mcp._commands.create_build", new_callable=AsyncMock) as mock:
+        mock.return_value = "Build created successfully!"
+        _invoke([
+            "create-build", "AlmaLinux-10", "https://x/pkg-1-1.el10.src.rpm",
+            "--from-srpm", "--no-add-epel-dist",
+        ])
+    assert mock.call_args[1]["add_epel_dist"] is False
+
+
 def test_create_build_multiple_packages():
     with patch("albs_mcp._commands.create_build", new_callable=AsyncMock) as mock:
         mock.return_value = "Build created successfully!"

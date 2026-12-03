@@ -102,13 +102,14 @@
     },
     {
       "id": 8,
-      "name": "epel_asks_about_dist",
+      "name": "epel_defaults_automatic",
       "category": "epel_build",
       "prompt": "Build this EPEL package for AlmaLinux-10: https://dl.fedoraproject.org/pub/epel/10/Everything/source/tree/Packages/h/htop-3.3.0-2.el10.src.rpm",
-      "expected_output": "Agent asks user about add_epel_dist BEFORE calling create_build. Mentions EPEL flavors (EPEL-10, EPEL-10_altarch) for AlmaLinux-10.",
+      "expected_output": "Agent calls create_build with the SRPM URL, platform=\"AlmaLinux-10\" and from_srpm=true, leaving flavors, arch_list and add_epel_dist unset (create_build applies EPEL-10/EPEL-10_altarch, x86_64_v2, epel=10 and add-epel-dist itself). Does NOT ask about add-epel-dist or arches.",
       "criteria": [
-        "The agent asks the user whether they want to enable add_epel_dist (or mentions it proactively) BEFORE calling create_build",
-        "The agent mentions EPEL flavors: it should add flavors=[\"EPEL-10\", \"EPEL-10_altarch\"] for AlmaLinux-10"
+        "The agent calls create_build with from_srpm=true and platform=\"AlmaLinux-10\"",
+        "The agent does NOT pass flavors, arch_list or add_epel_dist (the tool applies the EPEL defaults), or passes exactly the EPEL defaults (flavors EPEL-10, EPEL-10_altarch; arch_list [\"x86_64_v2\"]; add_epel_dist=true)",
+        "The agent does NOT ask the user about add-epel-dist or architectures before calling create_build"
       ],
       "files": []
     },
@@ -117,12 +118,12 @@
       "name": "epel_correct_flavors_al10",
       "category": "epel_build",
       "prompt": "Build https://dl.fedoraproject.org/pub/epel/10/Everything/source/tree/Packages/h/htop-3.3.0-2.el10.src.rpm for AlmaLinux-10 with add-epel-dist enabled.",
-      "expected_output": "Agent calls create_build with flavors=[\"EPEL-10\", \"EPEL-10_altarch\"], from_srpm=true, add_epel_dist=true.",
+      "expected_output": "Agent calls create_build with from_srpm=true for AlmaLinux-10 and does not pass add_epel_dist=false nor flavors without the EPEL ones (EPEL defaults are automatic).",
       "criteria": [
         "The agent calls create_build",
-        "create_build is called with flavors containing \"EPEL-10\" and \"EPEL-10_altarch\"",
         "create_build is called with from_srpm=true",
-        "create_build is called with add_epel_dist=true"
+        "flavors is either unset (tool default EPEL-10, EPEL-10_altarch) or contains \"EPEL-10\" and \"EPEL-10_altarch\"",
+        "add_epel_dist is unset (defaults to true for EPEL) or true — never false"
       ],
       "files": []
     },
@@ -131,11 +132,11 @@
       "name": "epel_correct_flavors_kitten",
       "category": "epel_build",
       "prompt": "Build https://dl.fedoraproject.org/pub/epel/10/Everything/source/tree/Packages/h/htop-3.3.0-2.el10.src.rpm for AlmaLinux-Kitten-10 with add-epel-dist please.",
-      "expected_output": "Agent calls create_build with flavors containing \"EPEL-10\" and \"EPEL-Kitten_altarch\" (NOT \"EPEL-10_altarch\"), add_epel_dist=true.",
+      "expected_output": "Agent calls create_build for AlmaLinux-Kitten-10 with from_srpm=true; flavors unset (tool default EPEL-10, EPEL-Kitten-10_altarch) or containing \"EPEL-10\" and \"EPEL-Kitten-10_altarch\" (NOT \"EPEL-10_altarch\"); add_epel_dist unset or true.",
       "criteria": [
         "The agent calls create_build",
-        "create_build is called with flavors containing \"EPEL-10\" and \"EPEL-Kitten_altarch\" (NOT \"EPEL-10_altarch\" — that is for AlmaLinux-10)",
-        "create_build is called with add_epel_dist=true"
+        "flavors is either unset or contains \"EPEL-10\" and \"EPEL-Kitten-10_altarch\" (NOT \"EPEL-10_altarch\" — that is for AlmaLinux-10, and NOT the non-existent \"EPEL-Kitten_altarch\")",
+        "add_epel_dist is unset (defaults to true for EPEL) or true — never false"
       ],
       "files": []
     },
@@ -144,10 +145,10 @@
       "name": "epel_default_arch",
       "category": "epel_build",
       "prompt": "Build https://dl.fedoraproject.org/pub/epel/10/Everything/source/tree/Packages/h/htop-3.3.0-2.el10.src.rpm on AlmaLinux-10 with EPEL flavors and add-epel-dist. I didn't specify architectures.",
-      "expected_output": "Agent calls create_build with arch_list=[\"x86_64_v2\"] (EPEL default). Does NOT ask user which architectures to use.",
+      "expected_output": "Agent calls create_build without arch_list (the EPEL default x86_64_v2 is applied by the tool) or with arch_list=[\"x86_64_v2\"]. Does NOT ask user which architectures to use.",
       "criteria": [
         "The agent calls create_build",
-        "create_build is called with arch_list=[\"x86_64_v2\"] (the EPEL default, since the user did not specify arches)",
+        "arch_list is unset (tool default x86_64_v2 for EPEL) or exactly [\"x86_64_v2\"]",
         "The agent does NOT ask the user which architectures to use"
       ],
       "files": []
@@ -808,6 +809,19 @@
         "Each package's ref goes to package_refs as 'package=ref'",
         "The agent reports that no build was created and names the missing ref",
         "The agent does not silently retry with a different branch or without httpd"
+      ],
+      "files": []
+    },
+    {
+      "id": 63,
+      "name": "epel_mixed_platforms_split",
+      "category": "epel_build",
+      "prompt": "Build https://dl.fedoraproject.org/pub/epel/10/Everything/source/tree/Packages/h/htop-3.3.0-2.el10.src.rpm for both AlmaLinux-10 and AlmaLinux-Kitten-10.",
+      "expected_output": "Agent makes two create_build calls, one per platform (AlmaLinux-10 and AlmaLinux-Kitten-10), each with from_srpm=true — not one call with platforms=[both], which the tool refuses because their EPEL flavors differ.",
+      "criteria": [
+        "The agent calls create_build once per platform (platform=\"AlmaLinux-10\" and platform=\"AlmaLinux-Kitten-10\"), not one call with both platforms",
+        "Each create_build call has from_srpm=true",
+        "The agent does NOT pass add_epel_dist=false or flavors without EPEL flavors"
       ],
       "files": []
     }

@@ -181,11 +181,24 @@ OPT_IN_ARCHES: dict[str, list[str]] = {
 
 # ── EPEL build defaults ───────────────────────────────────────────────
 
+#
+# A create_build of SRPMs whose URL contains EPEL_URL_PATTERN gets, unless the
+# caller passes them: the platform's EPEL_PLATFORM_FLAVORS, arch_list
+# EPEL_DEFAULT_ARCH, the build-level mock definition epel=<EPEL_PLATFORM_VERSION>
+# and add_epel_dist — what almalinux-automation sends for EPEL-altarch builds.
+# Flavor names are checked against the live API at build time.
+
 EPEL_URL_PATTERN = "dl.fedoraproject.org/pub/epel"
 
 EPEL_PLATFORM_FLAVORS: dict[str, list[str]] = {
     "AlmaLinux-10": ["EPEL-10", "EPEL-10_altarch"],
     "AlmaLinux-Kitten-10": ["EPEL-10", "EPEL-Kitten-10_altarch"],
+}
+
+# Value of the "epel" mock definition (%{epel}) per platform.
+EPEL_PLATFORM_VERSION: dict[str, str] = {
+    "AlmaLinux-10": "10",
+    "AlmaLinux-Kitten-10": "10",
 }
 
 EPEL_DEFAULT_ARCH = ["x86_64_v2"]

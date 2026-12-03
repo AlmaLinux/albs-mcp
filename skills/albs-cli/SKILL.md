@@ -112,18 +112,22 @@ A dependency the template leaves without a stream (`perl: []`) must get one via
 
 ## Building EPEL packages
 
-When building from EPEL SRPMs (dl.fedoraproject.org/pub/epel/):
+When building from EPEL SRPMs (dl.fedoraproject.org/pub/epel/), pass the URLs
+with `--from-srpm` and the platform; leave `--flavor`, `--arch`, `--definitions`
+and `--add-epel-dist` out unless the user asked for something else — the command
+fills them in itself:
 
-1. ASK the user if they want to enable `--add-epel-dist`, UNLESS they already mentioned it.
-2. Add correct EPEL flavors:
-   - AlmaLinux-10: `--flavor EPEL-10 --flavor EPEL-10_altarch`
-   - AlmaLinux-Kitten-10: `--flavor EPEL-10 --flavor EPEL-Kitten_altarch`
-3. Use `--arch x86_64_v2` unless the user specified different architectures.
+- flavors: AlmaLinux-10 → `EPEL-10`, `EPEL-10_altarch`; AlmaLinux-Kitten-10 → `EPEL-10`, `EPEL-Kitten-10_altarch`;
+- arch `x86_64_v2` (do not ask about arches);
+- mock definition `epel=10` (merged with `--definitions`);
+- add-epel-dist on: per-task `dist=.elN_M.alma_altarch` from each SRPM's release (`1.el10_3.1` → `.el10_3`).
+
+What is passed explicitly wins (`--no-add-epel-dist`; `--flavor` REPLACES the EPEL
+flavors, so include them). One platform per command, no EPEL and non-EPEL SRPMs
+together — the command refuses both.
 
 ```bash
-albs create-build AlmaLinux-10 https://dl.fedoraproject.org/.../pkg.src.rpm \
-  --from-srpm --add-epel-dist --arch x86_64_v2 \
-  --flavor EPEL-10 --flavor EPEL-10_altarch
+albs create-build AlmaLinux-10 https://dl.fedoraproject.org/.../pkg.src.rpm --from-srpm
 ```
 
 ## Signing builds

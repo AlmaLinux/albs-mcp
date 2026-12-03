@@ -424,13 +424,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--arch", action="append", default=[],
         help=(
             "Architecture to build (repeat for multiple). Default: the "
-            "platform's arches except opt-in ones (riscv64 on AlmaLinux-10)."
+            "platform's arches except opt-in ones (riscv64 on AlmaLinux-10); "
+            "x86_64_v2 for EPEL SRPMs."
         ),
     )
     p.add_argument("--skip-tests", action="store_true", help="Disable %%check phase.")
     p.add_argument(
-        "--add-epel-dist", action="store_true",
-        help="Extract .elN dist suffix and set per-task mock definition.",
+        "--add-epel-dist", action=argparse.BooleanOptionalAction, default=None,
+        help=(
+            "Set per-task dist=.elN_M.alma_altarch from each package's "
+            "release. Default: on for EPEL SRPMs, off otherwise."
+        ),
     )
     p.add_argument("--beta", action="store_true", help="Enable beta flavor.")
     p.add_argument("--secureboot", action="store_true", help="Enable SecureBoot.")
@@ -449,7 +453,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--flavor", action="append", default=[],
-        help="Additional flavor name (repeat for multiple).",
+        help=(
+            "Additional flavor name (repeat for multiple). For EPEL SRPMs "
+            "it replaces the platform's default EPEL flavors."
+        ),
     )
     p.add_argument(
         "--with", action="append", default=[], dest="with",

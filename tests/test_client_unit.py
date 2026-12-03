@@ -1165,6 +1165,32 @@ def test_extract_el_version_el8():
     assert extract_el_version("pkg-1.0-1.el8_9") == ".el8_9"
 
 
+def test_extract_el_version_drops_release_suffix():
+    """Only .elN_M: what the release has after the dist is not part of it."""
+    url = "https://dl.fedoraproject.org/pub/epel/10.3/Everything/source/tree/Packages/p/python3.13-3.13.18-1.el10_3.1.src.rpm"
+    assert extract_el_version(url) == ".el10_3"
+
+
+def test_extract_el_version_drops_alma_suffix():
+    assert extract_el_version("imports/c9s/bash-5.1-1.el9_2.alma.1") == ".el9_2"
+    assert extract_el_version("pkg-1.0-1.el10.1") == ".el10"
+
+
+@pytest.mark.asyncio
+async def test_create_build_add_epel_dist_release_suffix(client):
+    client._platforms_cache = {"AlmaLinux-Kitten-10": ["x86_64_v2"]}
+    client._http.post = AsyncMock(return_value=_mock_response(
+        {"id": 88886, "created_at": "2026-12-03T00:00:00"}
+    ))
+    url = "https://dl.fedoraproject.org/pub/epel/10.3/Everything/source/tree/Packages/p/python3.13-3.13.18-1.el10_3.1.src.rpm"
+    await client.create_build(
+        packages=[{url: "None"}], platforms=["AlmaLinux-Kitten-10"],
+        from_srpm=True, add_epel_dist=True,
+    )
+    task = client._http.post.call_args[1]["json"]["tasks"][0]
+    assert task["mock_options"] == {"definitions": {"dist": ".el10_3.alma_altarch"}}
+
+
 # ── create_build: add_epel_dist ──────────────────────────────────────
 
 # ── create_build: custom Git URLs ─────────────────────────────────────

@@ -11,6 +11,9 @@ import pytest
 
 import albs_mcp._commands as commands_module
 from albs_mcp.constants import (
+    EPEL_DEFAULT_ARCH,
+    EPEL_PLATFORM_FLAVORS,
+    EPEL_PLATFORM_VERSION,
     LOG_ERROR_PATTERN,
     LOG_MAX_LINE_CHARS,
     LOG_MAX_RESULT_CHARS,
@@ -1231,38 +1234,289 @@ async def test_build_configs_network_error(bc_client):
     bc_client.create_build.assert_not_awaited()
 
 
-# ── create_build: EPEL params (AI passes explicitly) ─────────────────
+# ── create_build: EPEL defaults ──────────────────────────────────────
 
 EPEL_SRPM = "https://dl.fedoraproject.org/pub/epel/10/Everything/source/tree/Packages/p/pkg-1.0-1.el10.src.rpm"
+EPEL_SRPM_SUFFIX = "https://dl.fedoraproject.org/pub/epel/10.3/Everything/source/tree/Packages/p/python3.13-3.13.18-1.el10_3.1.src.rpm"
+NON_EPEL_SRPM = "https://example.com/srpms/pkg-1.0-1.el10.src.rpm"
 
 
 @pytest.mark.asyncio
-async def test_create_build_epel_no_auto_detection(mock_client):
-    """EPEL URLs should NOT trigger automatic arch/flavor changes."""
-    await create_build(
-        packages=[EPEL_SRPM],
-        platform="almalinux-10",
-        from_srpm=True,
-    )
-    call_args = mock_client.create_build.call_args[1]
-    assert call_args["arch_list"] is None
-    assert call_args["additional_flavors"] is None
-
-
-@pytest.mark.asyncio
-async def test_create_build_epel_flavors_passed_explicitly(mock_client):
-    """AI passes EPEL flavors explicitly after consulting the user."""
+async def test_create_build_epel_defaults_al10(mock_client):
     result = await create_build(
-        packages=[EPEL_SRPM],
-        platform="almalinux-10",
-        from_srpm=True,
-        flavors=["EPEL-10", "EPEL-10_altarch"],
-        arch_list=["x86_64_v2"],
+        packages=[EPEL_SRPM], platform="AlmaLinux-10", from_srpm=True,
     )
     assert "Build created successfully" in result
-    call_args = mock_client.create_build.call_args[1]
-    assert call_args["additional_flavors"] == ["EPEL-10", "EPEL-10_altarch"]
-    assert call_args["arch_list"] == ["x86_64_v2"]
+    kw = mock_client.create_build.call_args[1]
+    assert kw["additional_flavors"] == ["EPEL-10", "EPEL-10_altarch"]
+    assert kw["arch_list"] == ["x86_64_v2"]
+    assert kw["definitions"] == {"epel": "10"}
+    assert kw["add_epel_dist"] is True
+    assert (
+        "EPEL build: flavors EPEL-10, EPEL-10_altarch; arch x86_64_v2; "
+        "definition epel=10; add-epel-dist"
+    ) in result
+    assert "not built by default" not in result
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_defaults_kitten(mock_client):
+    await create_build(
+        packages=[EPEL_SRPM], platform="AlmaLinux-Kitten-10", from_srpm=True,
+    )
+    kw = mock_client.create_build.call_args[1]
+    assert kw["additional_flavors"] == ["EPEL-10", "EPEL-Kitten-10_altarch"]
+    assert kw["arch_list"] == ["x86_64_v2"]
+    assert kw["definitions"] == {"epel": "10"}
+    assert kw["add_epel_dist"] is True
+
+
+def test_epel_constants_match_automation():
+    assert EPEL_PLATFORM_FLAVORS == {
+        "AlmaLinux-10": ["EPEL-10", "EPEL-10_altarch"],
+        "AlmaLinux-Kitten-10": ["EPEL-10", "EPEL-Kitten-10_altarch"],
+    }
+    assert EPEL_PLATFORM_VERSION == {"AlmaLinux-10": "10", "AlmaLinux-Kitten-10": "10"}
+    assert EPEL_DEFAULT_ARCH == ["x86_64_v2"]
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_explicit_values_win(mock_client):
+    result = await create_build(
+        packages=[EPEL_SRPM], platform="AlmaLinux-10", from_srpm=True,
+        flavors=["EPEL-10"], arch_list=["x86_64", "aarch64"],
+        definitions={"epel": "9", "foo": "bar"}, add_epel_dist=False,
+    )
+    kw = mock_client.create_build.call_args[1]
+    assert kw["additional_flavors"] == ["EPEL-10"]
+    assert kw["arch_list"] == ["x86_64", "aarch64"]
+    assert kw["definitions"] == {"epel": "9", "foo": "bar"}
+    assert kw["add_epel_dist"] is False
+    assert "EPEL build: no defaults applied (as given:" in result
+    assert "add-epel-dist off" in result
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_definitions_merged(mock_client):
+    """User definitions are kept and epel=10 is added next to them."""
+    await create_build(
+        packages=[EPEL_SRPM], platform="AlmaLinux-10", from_srpm=True,
+        definitions={"foo": "bar"}, skip_tests=True,
+    )
+    kw = mock_client.create_build.call_args[1]
+    assert kw["definitions"] == {
+        "epel": "10", "foo": "bar", "__spec_check_template": "exit 0;",
+    }
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_definitions_json_string(mock_client):
+    await create_build(
+        packages=[EPEL_SRPM], platform="AlmaLinux-10", from_srpm=True,
+        definitions='{"epel": "10.1"}',
+    )
+    assert mock_client.create_build.call_args[1]["definitions"] == {"epel": "10.1"}
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_explicit_empty_flavors_kept(mock_client):
+    """An empty flavors list is "given": no EPEL flavors, with a warning."""
+    result = await create_build(
+        packages=[EPEL_SRPM], platform="AlmaLinux-10", from_srpm=True,
+        flavors=[],
+    )
+    kw = mock_client.create_build.call_args[1]
+    assert kw["additional_flavors"] is None or kw["additional_flavors"] == []
+    assert kw["arch_list"] == ["x86_64_v2"]
+    assert "NO EPEL flavor" in result
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_only_arch_given(mock_client):
+    await create_build(
+        packages=[EPEL_SRPM], platform="AlmaLinux-10", from_srpm=True,
+        arch_list=["x86_64"],
+    )
+    kw = mock_client.create_build.call_args[1]
+    assert kw["arch_list"] == ["x86_64"]
+    assert kw["additional_flavors"] == ["EPEL-10", "EPEL-10_altarch"]
+    assert kw["add_epel_dist"] is True
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_unknown_platform_error(mock_client):
+    result = await create_build(
+        packages=[EPEL_SRPM], platform="AlmaLinux-9", from_srpm=True,
+    )
+    assert result.startswith("Error: No EPEL defaults for platform(s) AlmaLinux-9")
+    assert "AlmaLinux-10" in result and "AlmaLinux-Kitten-10" in result
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_platform_case_sensitive(mock_client):
+    result = await create_build(
+        packages=[EPEL_SRPM], platform="almalinux-10", from_srpm=True,
+    )
+    assert "No EPEL defaults for platform(s) almalinux-10" in result
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_unknown_platform_all_given(mock_client):
+    """With flavors and the epel definition given, no table entry is needed."""
+    await create_build(
+        packages=[EPEL_SRPM], platform="AlmaLinux-9", from_srpm=True,
+        flavors=["EPEL"], definitions={"epel": "9"},
+    )
+    kw = mock_client.create_build.call_args[1]
+    assert kw["additional_flavors"] == ["EPEL"]
+    assert kw["arch_list"] == ["x86_64_v2"]
+    assert kw["definitions"] == {"epel": "9"}
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_two_platforms_different_flavors(mock_client):
+    result = await create_build(
+        packages=[EPEL_SRPM], platforms=["AlmaLinux-10", "AlmaLinux-Kitten-10"],
+        from_srpm=True,
+    )
+    assert "different EPEL flavors" in result
+    assert "one build per platform" in result
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_mixed_with_non_epel_error(mock_client):
+    result = await create_build(
+        packages=[EPEL_SRPM, NON_EPEL_SRPM], platform="AlmaLinux-10",
+        from_srpm=True,
+    )
+    assert "EPEL and non-EPEL SRPMs cannot be built together" in result
+    assert NON_EPEL_SRPM in result
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_url_requires_from_srpm(mock_client):
+    result = await create_build(
+        packages=[EPEL_SRPM], platform="AlmaLinux-10", branch="a10",
+    )
+    assert "need from_srpm=True" in result
+    mock_client.create_build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_build_non_epel_srpm_untouched(mock_client):
+    result = await create_build(
+        packages=[NON_EPEL_SRPM], platform="AlmaLinux-10", from_srpm=True,
+    )
+    kw = mock_client.create_build.call_args[1]
+    assert kw["arch_list"] is None
+    assert kw["additional_flavors"] is None
+    assert kw["definitions"] is None
+    assert kw["add_epel_dist"] is False
+    assert "EPEL build" not in result
+
+
+@pytest.mark.asyncio
+async def test_create_build_non_epel_branch_untouched(mock_client):
+    await create_build(packages=["bash"], platform="AlmaLinux-9", branch="c9s")
+    kw = mock_client.create_build.call_args[1]
+    assert kw["arch_list"] is None
+    assert kw["additional_flavors"] is None
+    assert kw["definitions"] is None
+    assert kw["add_epel_dist"] is False
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_build_configs_branch(bc_client):
+    """Auto EPEL flavors feed the build_configs EPEL branch match."""
+    url = "https://dl.fedoraproject.org/pub/epel/10/source/f/fmt-11.1.4-1.el10_1.src.rpm"
+    result = await create_build(packages=[url], platform="AlmaLinux-10", from_srpm=True)
+    kw = bc_client.create_build.call_args[1]
+    assert kw["additional_flavors"] == ["EPEL-10", "EPEL-10_altarch"]
+    assert kw["definitions"] == {"epel": "10"}
+    assert kw["task_mock_options"] == {url: {"definitions": {"epel": "10"}}}
+    assert "build_configs: fmt (branch almalinux-epel-10" in result
+
+
+@pytest.fixture
+def real_client(monkeypatch, tmp_path):
+    """A real ALBSClient with its HTTP mocked: create_build builds the payload."""
+    from albs_mcp.client import ALBSClient
+    monkeypatch.setenv("ALBS_LOG_DIR", str(tmp_path))
+    client = ALBSClient(jwt_token="test-token")
+    client._platforms_cache = {
+        "AlmaLinux-10": ["i686", "x86_64", "x86_64_v2", "aarch64", "ppc64le", "s390x", "riscv64"],
+        "AlmaLinux-Kitten-10": ["i686", "x86_64", "x86_64_v2", "aarch64", "ppc64le", "s390x", "riscv64"],
+    }
+    client.get_flavors = AsyncMock(return_value={
+        "EPEL-10": 183, "EPEL-10_altarch": 217, "EPEL-Kitten-10_altarch": 216,
+    })
+    client.get_build_configs = AsyncMock(return_value={})
+    resp = MagicMock()
+    resp.json.return_value = {"id": 110100, "created_at": "2026-12-03"}
+    resp.raise_for_status = MagicMock()
+    client._http.post = AsyncMock(return_value=resp)
+    commands_module._client = client
+    return client
+
+
+def _payload(client) -> dict:
+    return client._http.post.call_args[1]["json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform, flavor_ids", [
+    ("AlmaLinux-Kitten-10", [183, 216]),
+    ("AlmaLinux-10", [183, 217]),
+])
+async def test_create_build_epel_payload(real_client, platform, flavor_ids):
+    await create_build(packages=[EPEL_SRPM], platform=platform, from_srpm=True)
+    data = _payload(real_client)
+    assert [p["name"] for p in data["platforms"]] == [platform]
+    assert data["platforms"][0]["arch_list"] == ["x86_64_v2"]
+    assert data["platform_flavors"] == flavor_ids
+    assert data["mock_options"]["definitions"] == {"epel": "10"}
+    assert data["tasks"] == [{
+        "url": EPEL_SRPM,
+        "ref_type": 3,
+        "module_platform_version": "null",
+        "module_version": "null",
+        "mock_options": {"definitions": {"dist": ".el10.alma_altarch"}},
+    }]
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_payload_release_suffix(real_client):
+    """1.el10_3.1 → dist .el10_3.alma_altarch, as almalinux-automation sets it."""
+    await create_build(
+        packages=[EPEL_SRPM_SUFFIX], platform="AlmaLinux-Kitten-10", from_srpm=True,
+    )
+    task = _payload(real_client)["tasks"][0]
+    assert task["mock_options"] == {"definitions": {"dist": ".el10_3.alma_altarch"}}
+
+
+@pytest.mark.asyncio
+async def test_create_build_epel_payload_dist_off(real_client):
+    await create_build(
+        packages=[EPEL_SRPM], platform="AlmaLinux-10", from_srpm=True,
+        add_epel_dist=False,
+    )
+    assert "mock_options" not in _payload(real_client)["tasks"][0]
+
+
+@pytest.mark.asyncio
+async def test_create_build_non_epel_payload_untouched(real_client):
+    await create_build(packages=[NON_EPEL_SRPM], platform="AlmaLinux-10", from_srpm=True)
+    data = _payload(real_client)
+    assert data["platforms"][0]["arch_list"] == [
+        "i686", "x86_64", "x86_64_v2", "aarch64", "ppc64le", "s390x",
+    ]
+    assert "platform_flavors" not in data
+    assert "mock_options" not in data
+    assert "mock_options" not in data["tasks"][0]
 
 
 # ── create_build: add_epel_dist ──────────────────────────────────────
@@ -1271,7 +1525,7 @@ async def test_create_build_epel_flavors_passed_explicitly(mock_client):
 async def test_create_build_add_epel_dist_from_srpm(mock_client):
     result = await create_build(
         packages=[EPEL_SRPM],
-        platform="almalinux-10",
+        platform="AlmaLinux-10",
         from_srpm=True,
         add_epel_dist=True,
     )

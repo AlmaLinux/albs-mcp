@@ -129,16 +129,20 @@ component is built even when ALBS would reuse it. Check the result's \
 "Components" lines show the intended refs.
 
 ## Building EPEL packages (SRPMs from dl.fedoraproject.org/pub/epel/)
-When a user wants to build packages from EPEL SRPMs, you MUST handle the following \
-BEFORE calling create_build:
-1. ASK the user if they want to enable add-epel-dist, \
-UNLESS they already mentioned it. If yes, pass add_epel_dist=True. \
-This extracts the .elN dist suffix from each package name/URL and sets a per-task \
-mock definition: dist=".elN.alma_altarch". Only works with from_tag or from_srpm.
-2. Add the correct EPEL flavors via the flavors parameter:
-   - For almalinux-10: flavors=["EPEL-10", "EPEL-10_altarch"]
-   - For almalinux-kitten-10: flavors=["EPEL-10", "EPEL-Kitten_altarch"]
-3. Use arch_list=["x86_64_v2"] unless the user explicitly specified different architectures.
+Pass the SRPM URLs with from_srpm=True and the platform, and leave flavors, \
+arch_list, definitions and add_epel_dist UNSET unless the user asked for \
+something else — create_build fills them in itself:
+- flavors: AlmaLinux-10 → ["EPEL-10", "EPEL-10_altarch"], \
+AlmaLinux-Kitten-10 → ["EPEL-10", "EPEL-Kitten-10_altarch"];
+- arch_list=["x86_64_v2"] (do NOT ask the user about arches);
+- mock definition epel=10 (merged with the user's definitions);
+- add_epel_dist=True: per-task dist=".elN_M.alma_altarch" taken from each \
+SRPM's release (".el10_3" from "1.el10_3.1" — the part after the dist is dropped).
+Whatever is passed explicitly wins (e.g. add_epel_dist=False when the user \
+does not want the altarch dist, or flavors=[...] which REPLACES the EPEL \
+flavors — then include the EPEL ones). Build one platform per call (their \
+EPEL flavors differ) and do not mix EPEL and non-EPEL SRPMs in one call — \
+the tool refuses both. Tell the user the "EPEL build:" line of the result.
 
 ## Signing builds (requires JWT token)
 1. First call get_build_info(build_id) and present a short summary to the user: \
@@ -575,7 +579,7 @@ async def create_build(
     tags: list[str] | None = None,
     arch_list: list[str] | None = None,
     skip_tests: bool = False,
-    add_epel_dist: bool = False,
+    add_epel_dist: bool | None = None,
     beta: bool = False,
     secureboot: bool = False,
     nosecureboot: bool = False,
@@ -600,8 +604,17 @@ async def create_build(
     Platforms and allowed architectures are fetched dynamically from ALBS.
     Use get_platforms to see available options.
 
-    For EPEL builds (SRPMs from dl.fedoraproject.org/pub/epel/), the tool
-    automatically applies EPEL-specific flavors and defaults arch to x86_64_v2.
+    EPEL builds (from_srpm with SRPM URLs from dl.fedoraproject.org/pub/epel/)
+    get, for each of flavors / arch_list / definitions["epel"] /
+    add_epel_dist the caller leaves unset: the platform's EPEL flavors
+    (AlmaLinux-10: EPEL-10, EPEL-10_altarch; AlmaLinux-Kitten-10: EPEL-10,
+    EPEL-Kitten-10_altarch), arch_list ["x86_64_v2"], the build-level mock
+    definition epel=10 (merged into definitions) and add_epel_dist=True. A
+    value passed explicitly, even an empty one, is kept. It is an error to
+    mix EPEL and non-EPEL SRPMs in one build, to pass EPEL URLs without
+    from_srpm, to build them on a platform without EPEL defaults (unless
+    flavors and definitions {"epel": N} are given) or on platforms whose
+    EPEL flavors differ (one build per platform).
 
     Args:
         platform: Target platform (single). Use get_platforms to see available options.
@@ -623,20 +636,25 @@ async def create_build(
               (must match packages length).
         arch_list: Architectures to build. Default: all for the platform
                    except opt-in arches (riscv64 on AlmaLinux-10 — pass it
-                   in arch_list to build it); x86_64_v2 for EPEL builds.
+                   in arch_list to build it); ["x86_64_v2"] for EPEL builds.
         skip_tests: Disable %check phase by adding
                     --define "__spec_check_template exit 0;" to mock definitions.
-        add_epel_dist: Extract .elN dist suffix from each package name/URL
-                       and set it as a per-task mock definition:
-                       dist=".elN.alma_altarch". Only works with from_tag
-                       or from_srpm. Recommended for EPEL-altarch builds.
+        add_epel_dist: Extract the .elN / .elN_M dist from each package
+                       name/URL (without what follows it in the release:
+                       "1.el10_3.1" → ".el10_3") and set it as a per-task
+                       mock definition: dist=".elN_M.alma_altarch". Only
+                       works with from_tag or from_srpm. Default: True for
+                       EPEL builds, False otherwise; pass False to turn it
+                       off for an EPEL build.
         beta: Enable beta flavor.
         secureboot: Enable SecureBoot signing.
         nosecureboot: Override secureboot requirement for SB packages.
         excludes: Space-separated packages to exclude from mock.
-        definitions: Dict of mock definitions, e.g. {"dist": ".el9"}.
+        definitions: Dict of mock definitions, e.g. {"dist": ".el9"}. EPEL
+                     builds get "epel": "10" added unless it is given.
         linked_builds: Build IDs to link.
-        flavors: Additional flavor names.
+        flavors: Additional flavor names. Given for an EPEL build, they
+                 replace the EPEL default flavors.
         with_opts: Mock --with options.
         without_opts: Mock --without options.
         modules: Modules to enable in mock, e.g. ["nodejs:18"]. To BUILD a

@@ -24,7 +24,6 @@ from .client import (
     get_whole_package_task_ids,
     is_almalinux_git,
     match_build_config,
-    opt_in_arches,
     package_git_url,
     srpm_package_name,
     tag_branch,
@@ -176,15 +175,8 @@ async def get_platforms() -> str:
         return _api_error("getting platforms", e)
     lines = [f"Platforms ({len(platforms)}):", ""]
     for p in platforms:
-        arch_list = p.get("arch_list", [])
-        line = f"  {p['name']:30} arches: {', '.join(arch_list)}"
-        opt_in = opt_in_arches(p["name"], arch_list)
-        if opt_in:
-            line += (
-                f"  [opt-in, not built by default: {', '.join(opt_in)} — "
-                f"request it explicitly (arch_list / --arch)]"
-            )
-        lines.append(line)
+        arches = ", ".join(p.get("arch_list", []))
+        lines.append(f"  {p['name']:30} arches: {arches}")
     return "\n".join(lines)
 
 
@@ -889,21 +881,6 @@ async def create_build(
             )
         except ValueError as e:
             return f"Error: {e}"
-
-    try:
-        if not arch_list:
-            # Same cached fetch create_build validates against — no extra call.
-            # An unknown platform is rejected by create_build right below.
-            platform_arches = await client.get_platform_arches()
-            for plat in all_platforms:
-                skipped = opt_in_arches(plat, platform_arches.get(plat, []))
-                if skipped:
-                    notes.append(
-                        f"{plat}: not built by default (opt-in): "
-                        f"{', '.join(skipped)} — request it explicitly (arch_list / --arch)"
-                    )
-    except Exception as e:
-        return _api_error("creating build", e)
 
     created: list[tuple[dict, dict]] = []
     for group in groups:

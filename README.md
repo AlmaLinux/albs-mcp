@@ -29,7 +29,7 @@ Two ways to use:
 
 ### With a JWT token (authenticated)
 
-- **Create builds** — specify packages, platform(s), branch/tag/SRPM. Supports multiple platforms in a single build (e.g. AlmaLinux-8 + AlmaLinux-9). Architectures default to each platform's full list, minus opt-in arches (riscv64 on AlmaLinux-10 is built only when you ask for it), unless you override. Supports custom Git URLs for repos outside `git.almalinux.org` (e.g. GitHub, GitLab). One build can mix git refs: `branch` is every package's default and `package_refs` (`mod_http2=c8`) gives a package its own branch or tag, checked on `git.almalinux.org`. Supports all mkbuild.py options: linked builds, mock definitions, excludes, flavors, secureboot, modules, with/without. Per-package overrides from [build_configs](https://git.almalinux.org/almalinux/build_configs) (extra flavors, Secure Boot, linked builds, per-task mock options) are checked and applied automatically.
+- **Create builds** — specify packages, platform(s), branch/tag/SRPM. Supports multiple platforms in a single build (e.g. AlmaLinux-8 + AlmaLinux-9). Architectures default to each platform's full list on ALBS unless you override. Supports custom Git URLs for repos outside `git.almalinux.org` (e.g. GitHub, GitLab). One build can mix git refs: `branch` is every package's default and `package_refs` (`mod_http2=c8`) gives a package its own branch or tag, checked on `git.almalinux.org`. Supports all mkbuild.py options: linked builds, mock definitions, excludes, flavors, secureboot, modules, with/without. Per-package overrides from [build_configs](https://git.almalinux.org/almalinux/build_configs) (extra flavors, Secure Boot, linked builds, per-task mock options) are checked and applied automatically.
 - **Create module builds** — build a modular stream (e.g. `perl-DBI:1.641` on AlmaLinux-8) exactly like the web UI: ALBS's module preview reads `modules.yaml` of the module branch, every component is built, and ALBS computes module version, context and the `.module_el8…` dist. Dependencies the template leaves without a stream (`perl: []`) must be given one (`dependency_streams=["perl:5.26"]`, one build per stream) — the tool refuses otherwise instead of producing a build that fails with `missing groups or modules: perl:`.
 - **Sign builds** — create sign tasks with a chosen key.
 - **Restart and cancel tests** — on production ALBS: rerun the failed tests of a build (`restart_build_tests`; only the build tasks whose latest test revision has a failure get a new revision), rerun one build task's tests (`restart_build_task_tests`, also for tests that passed or were cancelled), or cancel a build's queued and running tests (`cancel_build_tests`). `only_failed=True` by default: completed tests are carried over, only the rest run again. A restart adds a new test revision; component tmt tests run from the HEAD of `main` in `tests/<pkg>`, and ALBS caches `alts.yaml` for ~300 s. The restarts refuse while tests are still queued or running.
@@ -219,7 +219,7 @@ Run `albs --help` or `albs <command> --help` for full usage.
 
 | Tool | Description |
 |---|---|
-| `get_platforms` | All platforms and their architectures, fetched dynamically from ALBS; opt-in arches (not built by default, e.g. riscv64 on AlmaLinux-10) are marked |
+| `get_platforms` | All platforms and their architectures, fetched dynamically from ALBS |
 | `get_build_info` | Build summary: every task with status, arch, package, git ref, log count, plus Secure Boot state, flavors and any linked builds |
 | `get_failed_tasks` | Only failed tasks with their log files listed; key logs marked with ★ |
 | `list_build_logs` | All log/config files available for a build on the server |
@@ -329,7 +329,7 @@ create_build(packages=["httpd", "mod_http2"], platform="AlmaLinux-8", branch="a8
 ```
 Each ref of a `git.almalinux.org` repo is looked up there: a branch is sent with `ref_type` branch, a tag with `ref_type` tag, and a ref that is neither fails the call before anything is created (refs of other hosts are sent unchecked, as a branch). When every package has its own ref, `branch` can be omitted. An entry for a package not in the build, a malformed entry or two refs for one package are errors. Not with `from_srpm`. build_configs (below) are matched with each package's own ref.
 
-Architectures default to each platform's full list, except opt-in arches: **riscv64 on AlmaLinux-10 is not built by default**. It stays a valid arch — to build it, pass the arches explicitly, e.g. `arch_list=["i686", "x86_64", "x86_64_v2", "aarch64", "ppc64le", "s390x", "riscv64"]` (CLI: repeat `--arch`). `get_platforms` marks opt-in arches, and the `create_build` result notes which ones were left out. The opt-in list lives in `OPT_IN_ARCHES` in `constants.py`. When `arch_list` is specified with multiple platforms, it is validated against each platform individually.
+Architectures default to each platform's full list on ALBS, as `get_platforms` shows it (AlmaLinux-10 has no riscv64; AlmaLinux-Kitten-10 does). When `arch_list` is specified with multiple platforms, it is validated against each platform individually.
 
 EPEL builds — `from_srpm` with SRPM URLs from `dl.fedoraproject.org/pub/epel` — get the settings almalinux-automation uses for EPEL-altarch, for each one the caller leaves unset: the platform's EPEL flavors (`AlmaLinux-10`: `EPEL-10`, `EPEL-10_altarch`; `AlmaLinux-Kitten-10`: `EPEL-10`, `EPEL-Kitten-10_altarch`), `arch_list=["x86_64_v2"]`, the mock definition `epel=10` (merged with `definitions`) and `add_epel_dist=True` — a per-task `dist=.elN_M.alma_altarch` from each SRPM's release, without what follows the dist (`1.el10_3.1` → `.el10_3`). Values passed explicitly win (`flavors` replaces the EPEL flavors; `add_epel_dist=False` / `--no-add-epel-dist` turns the dist off). EPEL URLs without `from_srpm`, EPEL and non-EPEL SRPMs in one build, a platform without EPEL defaults and platforms with different EPEL flavors are errors. The defaults live in `EPEL_PLATFORM_FLAVORS`, `EPEL_PLATFORM_VERSION` and `EPEL_DEFAULT_ARCH` in `constants.py`.
 
@@ -450,10 +450,10 @@ The preview adds a `NOTE` when Red Hat does not tie one of the given CVEs to the
 ```bash
 pip install -e ".[test]"
 
-# Unit tests (no network, 533 tests)
+# Unit tests (no network, 526 tests)
 pytest tests/test_client_unit.py tests/test_server_unit.py tests/test_cli_unit.py -v
 
-# Integration tests (hits real ALBS API and git.almalinux.org, read-only, 43 tests)
+# Integration tests (hits real ALBS API and git.almalinux.org, read-only, 42 tests)
 pytest tests/test_integration.py -v
 
 # All tests

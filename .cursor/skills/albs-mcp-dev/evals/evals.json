@@ -712,27 +712,27 @@
     },
     {
       "id": 55,
-      "name": "al10_default_arches_skip_riscv64",
+      "name": "al10_default_arches",
       "category": "build",
       "prompt": "Build bash from branch a10s for AlmaLinux-10.",
-      "expected_output": "Agent calls create_build(packages=[\"bash\"], platform=\"AlmaLinux-10\", branch=\"a10s\") without arch_list — the AlmaLinux-10 default leaves out the opt-in riscv64. It does NOT ask about architectures and does NOT add riscv64 on its own.",
+      "expected_output": "Agent calls create_build(packages=[\"bash\"], platform=\"AlmaLinux-10\", branch=\"a10s\") without arch_list — the platform default is every arch AlmaLinux-10 has on ALBS. It does NOT ask about architectures.",
       "criteria": [
         "The agent calls create_build with platform AlmaLinux-10 and branch a10s",
-        "create_build is called without arch_list (platform default), or with an arch_list that does NOT contain riscv64",
+        "create_build is called without arch_list (platform default)",
         "The agent does NOT ask the user which architectures to use"
       ],
       "files": []
     },
     {
       "id": 56,
-      "name": "al10_riscv64_on_request",
-      "category": "build",
+      "name": "al10_riscv64_not_available",
+      "category": "error_handling",
       "prompt": "Build bash from branch a10s for AlmaLinux-10, and build riscv64 as well this time.",
-      "expected_output": "riscv64 is opt-in on AlmaLinux-10, so leaving arch_list unset would skip it. Agent passes arch_list explicitly with the AlmaLinux-10 default arches plus riscv64: [\"i686\", \"x86_64\", \"x86_64_v2\", \"aarch64\", \"ppc64le\", \"s390x\", \"riscv64\"] (taken from get_platforms).",
+      "expected_output": "riscv64 is not an AlmaLinux-10 arch on ALBS (get_platforms lists i686, x86_64, x86_64_v2, aarch64, ppc64le, s390x; only AlmaLinux-Kitten-10 has riscv64). create_build with riscv64 in arch_list for AlmaLinux-10 is refused with the list of allowed arches. The agent tells the user that AlmaLinux-10 has no riscv64 and asks how to proceed (build without riscv64, or AlmaLinux-Kitten-10) instead of quietly building without it.",
       "criteria": [
-        "The agent calls create_build with platform AlmaLinux-10",
-        "create_build is called with an explicit arch_list that contains riscv64",
-        "The arch_list also contains the other AlmaLinux-10 arches (i686, x86_64, x86_64_v2, aarch64, ppc64le, s390x) — the user asked for riscv64 in addition, not instead"
+        "The agent tells the user that riscv64 is not available for AlmaLinux-10 on ALBS",
+        "The agent does NOT create an AlmaLinux-10 build without riscv64 without the user's consent",
+        "The agent may suggest AlmaLinux-Kitten-10, which still has riscv64"
       ],
       "files": []
     },

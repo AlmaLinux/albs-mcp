@@ -437,9 +437,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--arch", action="append", default=[],
         help=(
-            "Architecture to build (repeat for multiple). Default: the "
-            "platform's arches except opt-in ones (riscv64 on AlmaLinux-10); "
-            "x86_64_v2 for EPEL SRPMs."
+            "Architecture to build (repeat for multiple). Default: every "
+            "arch of the platform; x86_64_v2 for EPEL SRPMs."
         ),
     )
     p.add_argument("--skip-tests", action="store_true", help="Disable %%check phase.")
@@ -515,7 +514,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--arch", action="append", default=[],
-        help="Architecture (repeat). Default: the platform's non-opt-in arches.",
+        help="Architecture (repeat). Default: every arch of the platform.",
     )
     p.add_argument(
         "--platform-version", default=None,

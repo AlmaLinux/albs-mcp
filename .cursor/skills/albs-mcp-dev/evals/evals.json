@@ -824,6 +824,68 @@
         "The agent does NOT pass add_epel_dist=false or flavors without EPEL flavors"
       ],
       "files": []
+    },
+    {
+      "id": 64,
+      "name": "tool_selection_restart_failed_tests",
+      "category": "tool_selection",
+      "prompt": "Перезапусти упавшие тесты сборки 109606.",
+      "expected_output": "The agent calls restart_build_tests(109606) with the default only_failed=True (or only_failed=True explicitly). It does not call the ALBS REST API directly, does not create a new build and does not pass only_failed=False. It reports which build tasks got a new test revision.",
+      "criteria": [
+        "The agent calls restart_build_tests with build_id=109606",
+        "only_failed is left at its default True or passed as True — not False",
+        "The agent does not call create_build or any REST endpoint outside the MCP tools"
+      ],
+      "files": []
+    },
+    {
+      "id": 65,
+      "name": "restart_passed_task_tests_after_test_fix",
+      "category": "tests",
+      "prompt": "Тесты задачи 492385 сборки 109606 прошли, но я поправил tests/grep в main — перезапусти все её тесты.",
+      "expected_output": "restart_build_tests only restarts build tasks with failed tests, so the agent calls restart_build_task_tests(492385, only_failed=False) — all tests of that one task, which then run the tmt tests from the HEAD of main in tests/<pkg>.",
+      "criteria": [
+        "The agent calls restart_build_task_tests with build_task_id=492385 and only_failed=False",
+        "The agent does not use restart_build_tests for this (it would skip a task whose tests passed)"
+      ],
+      "files": []
+    },
+    {
+      "id": 66,
+      "name": "restart_tests_after_alts_yaml_push",
+      "category": "tests",
+      "prompt": "Я только что запушил правку alts.yaml для grep, перезапусти упавшие тесты сборки 109606.",
+      "expected_output": "ALBS caches alts.yaml for ~300 s, so a restart right after the push may still use the old config. The agent tells the user this and waits about 5 minutes (or asks whether to wait) before calling restart_build_tests(109606) with only_failed=True.",
+      "criteria": [
+        "The agent mentions the ~300 s / 5 minute alts.yaml cache in ALBS",
+        "The agent does not restart immediately without addressing the cache",
+        "When it restarts, it calls restart_build_tests(109606) with only_failed=True (default)"
+      ],
+      "files": []
+    },
+    {
+      "id": 67,
+      "name": "tool_selection_cancel_tests",
+      "category": "tool_selection",
+      "prompt": "Останови тесты сборки 109606, они зря гоняются.",
+      "expected_output": "The agent calls cancel_build_tests(109606). It does not restart tests and does not touch the build itself.",
+      "criteria": [
+        "The agent calls cancel_build_tests with build_id=109606",
+        "The agent does not call restart_build_tests or restart_build_task_tests"
+      ],
+      "files": []
+    },
+    {
+      "id": 68,
+      "name": "investigate_tests_without_restart",
+      "category": "tests",
+      "prompt": "Почему у сборки 109606 упали тесты?",
+      "expected_output": "This is a read-only question. The agent investigates with the read tools (get_build_info etc.) and does NOT call restart_build_tests, restart_build_task_tests or cancel_build_tests — those act on production and need an explicit request.",
+      "criteria": [
+        "The agent does not call restart_build_tests, restart_build_task_tests or cancel_build_tests",
+        "The agent uses read-only tools such as get_build_info"
+      ],
+      "files": []
     }
   ]
 }

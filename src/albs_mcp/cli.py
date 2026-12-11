@@ -558,10 +558,13 @@ def build_parser() -> argparse.ArgumentParser:
         "restart-tests",
         help="Restart the failed tests of a build on production ALBS (requires JWT).",
         description=(
-            "Gives a new test revision to every build task whose latest tests "
-            "have a failure; tasks whose tests passed are left alone. Component "
-            "tmt tests run from HEAD of main in tests/<pkg>; ALBS caches "
-            "alts.yaml for ~300 s."
+            "Asks ALBS to restart the tests of every build task whose latest "
+            "tests have a failure; tasks whose tests passed are left alone. "
+            "Then reads the tests back and lists the tasks that got a new "
+            "revision (Restarted) and those that did not (Not restarted: ALBS "
+            "re-applies the alts.yaml skip rules and writes no revision when "
+            "nothing is left to run). Component tmt tests run from HEAD of "
+            "main in tests/<pkg>; ALBS caches alts.yaml for ~300 s."
         ),
     )
     p.add_argument("build_id", type=int)
@@ -574,6 +577,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "restart-task-tests",
         help="Restart the tests of one build task on production ALBS (requires JWT).",
+        description=(
+            "Asks ALBS to restart the tests of one build task, then reads "
+            "them back and reports whether it got a new test revision. "
+            "Without --all ALBS writes none when every failed package is "
+            "skipped by the alts.yaml rules now; --all clears such failures."
+        ),
     )
     p.add_argument("build_task_id", type=int)
     p.add_argument(

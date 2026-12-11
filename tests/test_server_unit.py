@@ -1589,7 +1589,8 @@ def _tested_build(*task_tests: list[dict]) -> dict:
 
 
 @pytest.fixture
-def tests_client(mock_client):
+def tests_client(mock_client, monkeypatch):
+    monkeypatch.setattr(commands_module, "TEST_RESTART_POLL_DELAYS", (0, 0))
     mock_client.restart_build_tests = AsyncMock(return_value={"ok": True})
     mock_client.restart_build_task_tests = AsyncMock(return_value={"ok": True})
     mock_client.cancel_build_tests = AsyncMock(return_value={"ok": True})
@@ -1606,12 +1607,19 @@ async def test_restart_build_tests_restarts_tasks_with_failures(tests_client):
          _test_task(6, 3, 2)],
         [],
     ))
+    tests_client.get_latest_test_tasks = AsyncMock(return_value=[
+        _test_task(7, 3, 3), _test_task(8, 1, 3), _test_task(9, 3, 3),
+    ])
     result = await restart_build_tests(50000)
     tests_client.restart_build_tests.assert_awaited_once_with(50000, True)
-    assert "Tests restarted for build #50000 (only_failed=True)" in result
+    tests_client.get_latest_test_tasks.assert_awaited_once_with(300002)
+    assert "ALBS accepted the test restart (only_failed=True)" in result
+    assert "Candidates: 1 build task(s)" in result
+    assert "Restarted — a new test revision for 1 build task(s)" in result
     assert "task_id=300002" in result
-    assert "revision 2: 2 completed, 1 failed" in result
-    assert "reruns 1 of 3, completed ones carried over" in result
+    assert "revision 2 → 3: 2 completed, 1 created" in result
+    assert "1 of 3 tests to run, 2 carried over" in result
+    assert "Not restarted" not in result
     assert "task_id=300001" not in result
     assert "1 build task(s) without failed tests keep their results" in result
     assert "HEAD of main in tests/<pkg>" in result
@@ -1623,10 +1631,59 @@ async def test_restart_build_tests_all(tests_client):
     tests_client.get_build = AsyncMock(return_value=_tested_build(
         [_test_task(1, 4), _test_task(2, 3)], [], [],
     ))
+    tests_client.get_latest_test_tasks = AsyncMock(return_value=[
+        _test_task(3, 1, 2), _test_task(4, 1, 2),
+    ])
     result = await restart_build_tests(50000, only_failed=False)
     tests_client.restart_build_tests.assert_awaited_once_with(50000, False)
     assert "(only_failed=False)" in result
-    assert "reruns all 2" in result
+    assert "2 of 2 tests to run" in result
+    assert "carried over" not in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_all_without_new_revision(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 4), _test_task(2, 3)], [], [],
+    ))
+    tests_client.get_latest_test_tasks = AsyncMock(return_value=[
+        _test_task(1, 4), _test_task(2, 3),
+    ])
+    result = await restart_build_tests(50000, only_failed=False)
+    assert "Restarted" not in result
+    assert "Not restarted" in result
+    assert "every package of the task is skipped" in result
+    # the advice to restart with only_failed=False is no use here
+    assert "restart_build_task_tests(300001" not in result
+    # the read was retried before giving up
+    assert tests_client.get_latest_test_tasks.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_read_back_fails(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 4)], [], [],
+    ))
+    tests_client.get_latest_test_tasks = AsyncMock(
+        side_effect=_http_status_error(502)
+    )
+    result = await restart_build_tests(50000)
+    assert "Unknown — reading the tests back failed for 1 build task(s)" in result
+    assert "task_id=300001" in result
+    assert "Restarted" not in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_new_revision_on_second_read(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 4)], [], [],
+    ))
+    tests_client.get_latest_test_tasks = AsyncMock(side_effect=[
+        [_test_task(1, 4)], [_test_task(2, 1, 2)],
+    ])
+    result = await restart_build_tests(50000)
+    assert "revision 1 → 2" in result
+    assert "Not restarted" not in result
 
 
 @pytest.mark.asyncio
@@ -1704,11 +1761,17 @@ async def test_restart_build_task_tests_tool(tests_client):
     tests_client.get_latest_test_tasks = AsyncMock(return_value=[
         _test_task(1, 4, 3), _test_task(2, 3, 3),
     ])
+    tests_client.get_latest_test_tasks.side_effect = [
+        [_test_task(1, 4, 3), _test_task(2, 3, 3)],
+        [_test_task(3, 1, 4), _test_task(4, 3, 4)],
+    ]
     result = await restart_build_task_tests(300002)
     tests_client.restart_build_task_tests.assert_awaited_once_with(300002, True)
-    assert "Tests restarted for build task #300002 (only_failed=True)" in result
-    assert "revision 3: 1 completed, 1 failed" in result
-    assert "reruns 1 of 2" in result
+    assert result.startswith(
+        "Restarted: build task #300002 has a new test revision (only_failed=True)"
+    )
+    assert "revision 3 → 4: 1 completed, 1 created" in result
+    assert "1 of 2 tests to run, 1 carried over" in result
     assert "~300 s" in result
 
 
@@ -1728,9 +1791,13 @@ async def test_restart_build_task_tests_passed_all(tests_client):
     tests_client.get_latest_test_tasks = AsyncMock(return_value=[
         _test_task(1, 3, 2), _test_task(2, 3, 2),
     ])
+    tests_client.get_latest_test_tasks.side_effect = [
+        [_test_task(1, 3, 2), _test_task(2, 3, 2)],
+        [_test_task(3, 1, 3), _test_task(4, 1, 3)],
+    ]
     result = await restart_build_task_tests(300002, only_failed=False)
     tests_client.restart_build_task_tests.assert_awaited_once_with(300002, False)
-    assert "reruns all 2" in result
+    assert "2 of 2 tests to run" in result
 
 
 @pytest.mark.asyncio
@@ -1738,9 +1805,13 @@ async def test_restart_build_task_tests_cancelled_rerun(tests_client):
     tests_client.get_latest_test_tasks = AsyncMock(return_value=[
         _test_task(1, 5), _test_task(2, 3),
     ])
+    tests_client.get_latest_test_tasks.side_effect = [
+        [_test_task(1, 5), _test_task(2, 3)],
+        [_test_task(3, 1, 2), _test_task(4, 3, 2)],
+    ]
     result = await restart_build_task_tests(300002)
     tests_client.restart_build_task_tests.assert_awaited_once_with(300002, True)
-    assert "reruns 1 of 2" in result
+    assert "1 of 2 tests to run, 1 carried over" in result
 
 
 @pytest.mark.asyncio
@@ -1772,6 +1843,155 @@ async def test_restart_build_task_tests_auth_error(tests_client):
     )
     result = await restart_build_task_tests(300002)
     assert result.startswith("Auth error")
+
+
+# ── restart: the report follows what ALBS did (build #109606) ────────
+
+def _alts(bt: int, revision: int, *statuses: int) -> list[dict]:
+    """Test tasks of one revision of build task ``bt``, as ALBS lists them."""
+    return [
+        {"id": bt * 100 + i, "build_task_id": bt, "revision": revision,
+         "status": status, "kind": "package", "package_name": f"pkg{i}"}
+        for i, status in enumerate(statuses)
+    ]
+
+
+def _bt(bt: int, arch: str, pkg: str, tests: list[dict]) -> dict:
+    return {
+        "id": bt, "arch": arch, "status": 2,
+        "ref": {"url": f"https://git.almalinux.org/rpms/{pkg}.git",
+                "git_ref": "c9"},
+        "test_tasks": tests,
+    }
+
+
+def _albs_109606() -> tuple[dict, dict[int, list[dict]], list[str]]:
+    """Build #109606 on 11.12: failed tests in three build tasks.
+
+    ``restart_build_tests(109606, only_failed=True)`` gave a new revision to
+    grep x86_64 only: ALBS re-applied the alts.yaml skip rules, found nothing
+    left to rerun in ipa i686 and systemd i686, and wrote no revision there,
+    so their failed revision stayed the latest.
+    """
+    before = {
+        492394: _alts(492394, 4, 4, 3, 3, 3),            # grep x86_64
+        492379: _alts(492379, 3, 4, 4, *[3] * 15),       # ipa i686
+        492386: _alts(492386, 3, 4, *[3] * 24),          # systemd i686
+        492403: _alts(492403, 3, *[3] * 42),             # systemd x86_64
+    }
+    build = {
+        "id": 109606,
+        "tasks": [
+            _bt(492394, "x86_64", "grep",
+                _alts(492394, 3, 4, 3, 3, 3) + before[492394]),
+            _bt(492379, "i686", "ipa", before[492379]),
+            _bt(492386, "i686", "systemd", before[492386]),
+            _bt(492403, "x86_64", "systemd", before[492403]),
+            _bt(492360, "src", "grep", []),
+        ],
+    }
+    latest = dict(before)
+    calls: list[str] = []
+    return build, latest, calls
+
+
+def _albs_transport(build, latest, calls, restarted):
+    """ALBS over HTTP: PUT gives ``restarted`` build tasks a new revision."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        calls.append(f"{request.method} {path}")
+        if request.method == "GET" and path == f"/api/v1/builds/{build['id']}/":
+            return httpx.Response(200, json=build)
+        m = re.fullmatch(r"/api/v1/tests/(\d+)/latest", path)
+        if request.method == "GET" and m:
+            return httpx.Response(200, json=latest.get(int(m.group(1)), []))
+        if request.method == "PUT" and path.endswith("/restart"):
+            assert request.headers["authorization"] == "Bearer jwt"
+            for bt in restarted:
+                old = latest[bt]
+                revision = old[0]["revision"] + 1
+                latest[bt] = [
+                    {**t, "id": t["id"] + 1000, "revision": revision,
+                     "status": 3 if t["status"] == 3 else 1}
+                    for t in old
+                ]
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404, json={"detail": "Not Found"})
+    return httpx.MockTransport(handler)
+
+
+@pytest.fixture
+def albs_http(monkeypatch, tmp_path):
+    """The real ALBSClient talking to a mocked ALBS over HTTP."""
+    from albs_mcp.client import ALBSClient
+
+    monkeypatch.setenv("ALBS_LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        commands_module, "TEST_RESTART_POLL_DELAYS", (0, 0)
+    )
+
+    def make(build, latest, calls, restarted):
+        client = ALBSClient(jwt_token="jwt")
+        client._http = httpx.AsyncClient(
+            transport=_albs_transport(build, latest, calls, restarted)
+        )
+        commands_module._client = client
+        return client
+    return make
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_reports_what_albs_restarted(albs_http):
+    build, latest, calls = _albs_109606()
+    albs_http(build, latest, calls, restarted=[492394])
+    result = await restart_build_tests(109606)
+
+    assert "PUT /api/v1/tests/build/109606/restart" in calls
+    restarted, _, not_restarted = result.partition("Not restarted")
+    # grep got revision 5, only its failed test runs again
+    assert "Restarted" in restarted
+    assert "task_id=492394" in restarted
+    assert "revision 4 → 5" in restarted
+    assert "1 of 4 tests to run" in restarted
+    assert "492379" not in restarted and "492386" not in restarted
+    # ipa and systemd i686 still end in the failed revision 3
+    assert "task_id=492379" in not_restarted
+    assert "arch=      i686" in not_restarted
+    assert "revision 3: 15 completed, 2 failed" in not_restarted
+    assert "task_id=492386" in not_restarted
+    assert "revision 3: 24 completed, 1 failed" in not_restarted
+    assert "task_id=492394" not in not_restarted
+    assert "skip rules" in not_restarted
+    assert "restart_build_task_tests(492379, only_failed=False)" in not_restarted
+    # no promise before the fact
+    assert "New test revision for 3" not in result
+    # the build task without failures is not a candidate
+    assert "492403" not in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_task_tests_reports_no_new_revision(albs_http):
+    build, latest, calls = _albs_109606()
+    albs_http(build, latest, calls, restarted=[])
+    result = await restart_build_task_tests(492379)
+
+    assert "PUT /api/v1/tests/build_task/492379/restart" in calls
+    assert "Tests restarted" not in result
+    assert "Not restarted" in result
+    assert "revision 3: 15 completed, 2 failed" in result
+    assert "restart_build_task_tests(492379, only_failed=False)" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_task_tests_reports_new_revision(albs_http):
+    build, latest, calls = _albs_109606()
+    albs_http(build, latest, calls, restarted=[492394])
+    result = await restart_build_task_tests(492394)
+
+    assert result.startswith("Restarted")
+    assert "revision 4 → 5" in result
+    assert "1 of 4 tests to run" in result
+    assert "Not restarted" not in result
 
 
 @pytest.mark.asyncio

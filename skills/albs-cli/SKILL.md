@@ -146,10 +146,11 @@ albs create-build AlmaLinux-10 https://dl.fedoraproject.org/.../pkg.src.rpm --fr
 These commands start or stop real test runs on production ALBS — run them only when the user asked for it.
 
 1. `albs build-info BUILD_ID` — task IDs and statuses.
-2. `albs restart-tests BUILD_ID` — a new test revision for every build task whose latest tests have a failure; tasks whose tests passed are left alone. By default only the failed/cancelled tests run again (completed ones are carried over); `--all` reruns every test of those tasks.
+2. `albs restart-tests BUILD_ID` — restarts the tests of the build tasks whose latest tests have a failure (the candidates); tasks whose tests passed are left alone. By default only the failed/cancelled tests run again (completed ones are carried over); `--all` reruns every test of those tasks.
 3. `albs restart-task-tests TASK_ID [--all]` — one build task; also the way to rerun tests that passed (`--all`) or were cancelled.
-4. `albs cancel-tests BUILD_ID` — cancels queued tests and stops running ones. Cancelled tests are not failed ones: `restart-tests` skips them, use `restart-task-tests`.
-5. Component tmt tests run from the HEAD of `main` in `tests/<pkg>`, and ALBS caches `alts.yaml` for ~300 s — after pushing a test or alts.yaml fix, wait ~5 minutes before restarting. The restarts refuse while tests are still queued or running.
+4. Both read the tests back after the call and print what ALBS actually did: `Restarted` (task, arch, the new revision, how many tests run again) and `Not restarted` (no new revision, the failed one is still the latest). ALBS re-applies the `alts.yaml` skip rules before a restart and writes no revision when nothing is left to run — most likely the failed packages are skipped now. Report both lists as printed, no need to re-read the tests; `albs restart-task-tests TASK_ID --all` clears such old failures, but only run it when the user asks.
+5. `albs cancel-tests BUILD_ID` — cancels queued tests and stops running ones. Cancelled tests are not failed ones: `restart-tests` skips them, use `restart-task-tests`.
+6. Component tmt tests run from the HEAD of `main` in `tests/<pkg>`, and ALBS caches `alts.yaml` for ~300 s — after pushing a test or alts.yaml fix, wait ~5 minutes before restarting. The restarts refuse while tests are still queued or running.
 
 ## Creating release plans
 

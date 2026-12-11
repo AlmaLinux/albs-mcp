@@ -162,10 +162,11 @@ it shows each sign task's status (idle/in_progress/completed/failed).
 ## Restarting and cancelling tests (requires JWT token)
 These tools act on PRODUCTION ALBS: they start or stop real test runs. Call them only when the user asked for it, naming the build (or build task).
 1. Check the build first with get_build_info(build_id) — it lists the task IDs.
-2. restart_build_tests(build_id) reruns the tests of every build task whose latest test revision has a failed test; tasks with passing tests are left alone. Keep the default only_failed=True (completed tests are carried over, only failed/cancelled ones run again) unless the user wants every test of those tasks rerun (only_failed=False).
+2. restart_build_tests(build_id) asks ALBS to rerun the tests of the candidate build tasks — those whose latest test revision has a failed test; tasks with passing tests are left alone. Keep the default only_failed=True (completed tests are carried over, only failed/cancelled ones run again) unless the user wants every test of those tasks rerun (only_failed=False).
 3. restart_build_task_tests(build_task_id) restarts one build task's tests — also the way to rerun tests that passed (only_failed=False) or that were cancelled.
-4. cancel_build_tests(build_id) cancels the queued tests and stops the running ones of a build. Cancelled tests are not failed ones: restart them per task with restart_build_task_tests.
-5. A restart adds a new test revision. Component tmt tests run from the HEAD of main in tests/<pkg> at that moment, and ALBS caches alts.yaml for ~300 s — after pushing a test or alts.yaml fix, wait ~5 minutes before restarting. The restart tools refuse while tests are still queued or running.
+4. The restart tools read every candidate's tests back after the call and report what ALBS actually did: "Restarted" (build task, arch, the new revision, how many tests run again) and "Not restarted" (no new revision, the failed one is still the latest). ALBS re-applies the alts.yaml skip rules before a restart and writes no revision when nothing is left to run — most likely the failed packages are skipped now. Relay both lists as they are, with no need to re-read the tests; a full restart, restart_build_task_tests(build_task_id, only_failed=False), clears such old failures, but only call it when the user asks.
+5. cancel_build_tests(build_id) cancels the queued tests and stops the running ones of a build. Cancelled tests are not failed ones: restart them per task with restart_build_task_tests.
+6. A restart adds a new test revision. Component tmt tests run from the HEAD of main in tests/<pkg> at that moment, and ALBS caches alts.yaml for ~300 s — after pushing a test or alts.yaml fix, wait ~5 minutes before restarting. The restart tools refuse while tests are still queued or running.
 
 ## Creating release plans (requires JWT token)
 This server can CREATE a release plan but NEVER performs the actual release \
@@ -808,12 +809,20 @@ async def restart_build_tests(build_id: int, only_failed: bool = True) -> str:
     """Restart the failed tests of a build on PRODUCTION ALBS. Requires JWT token.
 
     This starts real test runs (ALTS) on build.almalinux.org — call it only
-    when the user asked for a test restart. Only the build tasks whose latest
-    test revision has a failed test get a new test revision; tasks whose tests
+    when the user asked for a test restart. The candidates are the build
+    tasks whose latest test revision has a failed test; tasks whose tests
     passed are left alone (restart those with restart_build_task_tests).
+    Refuses while tests of the candidates are still queued or running.
+
+    After the call it reads every candidate's tests back and reports what
+    ALBS did: "Restarted" (task, arch, new revision, tests to run) and "Not
+    restarted" (no new revision, the failed one is still the latest). ALBS
+    re-applies the alts.yaml skip rules first and writes no revision when
+    nothing is left to run — usually the failed packages are skipped now;
+    restart_build_task_tests(id, only_failed=False) clears those failures.
     Component tmt tests run from the HEAD of main in tests/<pkg>, and ALBS
     caches alts.yaml for ~300 s, so a fix pushed seconds ago may not apply
-    yet. Refuses while tests of those tasks are still queued or running.
+    yet.
 
     Args:
         build_id: The build ID.
@@ -831,12 +840,17 @@ async def restart_build_task_tests(
     """Restart the tests of one build task on PRODUCTION ALBS. Requires JWT token.
 
     This starts real test runs (ALTS) on build.almalinux.org — call it only
-    when the user asked for a test restart. Creates a new test revision for
-    the task (get_build_info lists task IDs). Use it to rerun one
-    package/arch, tests that passed (only_failed=False), or tests cancelled by
-    cancel_build_tests. Component tmt tests run from the HEAD of main in
-    tests/<pkg>, and ALBS caches alts.yaml for ~300 s. Refuses while the
-    task's tests are still queued or running.
+    when the user asked for a test restart (get_build_info lists task IDs).
+    Use it to rerun one package/arch, tests that passed (only_failed=False),
+    or tests cancelled by cancel_build_tests. Refuses while the task's tests
+    are still queued or running.
+
+    After the call it reads the task's tests back and reports "Restarted"
+    with the new revision, or "Not restarted" when ALBS wrote none: it
+    re-applies the alts.yaml skip rules first, and with only_failed=True the
+    failed packages are then usually skipped — only_failed=False clears those
+    failures. Component tmt tests run from the HEAD of main in tests/<pkg>,
+    and ALBS caches alts.yaml for ~300 s.
 
     Args:
         build_task_id: The build task ID (task_id in get_build_info).

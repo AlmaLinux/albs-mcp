@@ -1429,13 +1429,6 @@ def _tests_summary(tests: list[dict]) -> str:
     return f"revision {tests[0]['revision']}: {states}"
 
 
-def _rerun_text(tests: list[dict], only_failed: bool) -> str:
-    if not only_failed:
-        return f"reruns all {len(tests)}"
-    rerun = sum(1 for t in tests if t["status"] != TEST_TASK_COMPLETED)
-    return f"reruns {rerun} of {len(tests)}, completed ones carried over"
-
-
 def _tests_busy(tests: list[dict]) -> bool:
     return any(t["status"] in TEST_TASK_ACTIVE for t in tests)
 
@@ -1455,6 +1448,90 @@ def _confirm(result: dict, action: str) -> str | None:
     return f"Error: ALBS did not confirm {action} (response: {result!r})."
 
 
+# Pauses (s) before re-reading the build tasks whose latest test revision has
+# not changed yet after a restart. ALBS writes the new revisions within the
+# PUT request, so the first read normally shows them; the pauses only cover a
+# commit that lands late. A task still unchanged after them got no revision.
+TEST_RESTART_POLL_DELAYS = (1.0, 2.0)
+
+
+def _revision(tests: list[dict]) -> int:
+    return max((t["revision"] for t in tests), default=0)
+
+
+async def _tests_after_restart(
+    client: ALBSClient, before: dict[int, int]
+) -> dict[int, list[dict] | Exception]:
+    """The latest tests of each build task in ``before`` after a restart.
+
+    ``before`` maps a build task ID to its latest test revision before the
+    restart. A task whose revision is still the same (or whose read failed)
+    is read again after each pause in TEST_RESTART_POLL_DELAYS.
+    """
+    async def read(build_task_id: int) -> list[dict] | Exception:
+        try:
+            return await client.get_latest_test_tasks(build_task_id)
+        except Exception as e:
+            return e
+
+    after: dict[int, list[dict] | Exception] = {}
+    pending = list(before)
+    for delay in (0, *TEST_RESTART_POLL_DELAYS):
+        if delay:
+            await asyncio.sleep(delay)
+        results = await asyncio.gather(*(read(bt) for bt in pending))
+        after.update(zip(pending, results))
+        pending = [
+            bt for bt in pending
+            if isinstance(after[bt], Exception)
+            or _revision(after[bt]) <= before[bt]
+        ]
+        if not pending:
+            break
+    return after
+
+
+def _new_revision_text(old: list[dict], new: list[dict]) -> str:
+    """``revision 4 → 5: 1 created, 3 completed — 1 of 4 tests to run, …``."""
+    to_run = sum(1 for t in new if t["status"] != TEST_TASK_COMPLETED)
+    carried = len(new) - to_run
+    text = (
+        f"revision {_revision(old)} → {_tests_summary(new)[len('revision '):]}"
+        f" — {to_run} of {len(new)} tests to run"
+    )
+    return text + (f", {carried} carried over" if carried else "")
+
+
+def _not_restarted_hint(build_task_ids: list[int], only_failed: bool) -> list[str]:
+    """Why ALBS wrote no new revision for these build tasks, and what next."""
+    why = (
+        "ALBS re-applies the alts.yaml skip rules (cached ~300 s) before a "
+        "restart and writes no new test revision when no test is left to run."
+    )
+    if not only_failed:
+        return [(
+            f"  {why} With only_failed=False that means every package of the "
+            "task is skipped by those rules now, so there is nothing to test "
+            "and the failed revision stays the latest."
+        )]
+    return [
+        (
+            f"  {why} Most likely the failed packages are skipped by those "
+            "rules now. A full restart gives the task a new revision without "
+            "them, which clears the old failures:"
+        ),
+        *(
+            f"    restart_build_task_tests({bt}, only_failed=False)"
+            for bt in build_task_ids
+        ),
+    ]
+
+
+def _task_line(task: dict) -> str:
+    pkg, _ = _task_package(task)
+    return f"  task_id={task['id']}  arch={task['arch']:>10}  pkg={pkg}  "
+
+
 async def restart_build_tests(build_id: int, only_failed: bool = True) -> str:
     client = _get_client()
     try:
@@ -1465,11 +1542,11 @@ async def restart_build_tests(build_id: int, only_failed: bool = True) -> str:
     tested = [
         (t, _latest_tests(t.get("test_tasks") or [])) for t in build["tasks"]
     ]
-    targets = [
+    candidates = [
         (t, latest) for t, latest in tested
         if any(x["status"] == TEST_TASK_FAILED for x in latest)
     ]
-    if not targets:
+    if not candidates:
         return (
             f"Build #{build_id}: no build task has failed tests in its latest "
             "test revision. ALBS restarts a build's tests only for such tasks, "
@@ -1477,7 +1554,7 @@ async def restart_build_tests(build_id: int, only_failed: bool = True) -> str:
             "To rerun one task's tests anyway: "
             "restart_build_task_tests(build_task_id, only_failed=False)."
         )
-    busy = [str(t["id"]) for t, latest in targets if _tests_busy(latest)]
+    busy = [str(t["id"]) for t, latest in candidates if _tests_busy(latest)]
     if busy:
         return _busy_error(
             f"build #{build_id} (build tasks {', '.join(busy)})"
@@ -1492,22 +1569,49 @@ async def restart_build_tests(build_id: int, only_failed: bool = True) -> str:
     if error:
         return error
 
-    lines = [
-        f"Tests restarted for build #{build_id} (only_failed={only_failed}).",
-        f"New test revision for {len(targets)} build task(s):",
-    ]
-    for t, latest in targets:
-        pkg, _ = _task_package(t)
+    after = await _tests_after_restart(
+        client, {t["id"]: _revision(latest) for t, latest in candidates}
+    )
+    restarted, kept, unknown = [], [], []
+    for t, latest in candidates:
+        new = after[t["id"]]
+        if isinstance(new, Exception):
+            unknown.append(_task_line(t) + f"could not read its tests: {new}")
+        elif _revision(new) > _revision(latest):
+            restarted.append(_task_line(t) + _new_revision_text(latest, new))
+        else:
+            kept.append((t["id"], _task_line(t) + _tests_summary(new or latest)))
+
+    lines = [(
+        f"Build #{build_id}: ALBS accepted the test restart "
+        f"(only_failed={only_failed}). Candidates: {len(candidates)} build "
+        "task(s) whose latest test revision has failed tests."
+    )]
+    if restarted:
         lines.append(
-            f"  task_id={t['id']}  arch={t['arch']:>10}  pkg={pkg}  "
-            f"{_tests_summary(latest)} → {_rerun_text(latest, only_failed)}"
+            f"Restarted — a new test revision for {len(restarted)} build task(s):"
         )
-    untouched = sum(1 for _, latest in tested if latest) - len(targets)
+        lines += restarted
+    if kept:
+        lines.append(
+            f"Not restarted — no new revision, the failed one is still the "
+            f"latest for {len(kept)} build task(s):"
+        )
+        lines += [line for _, line in kept]
+        lines += _not_restarted_hint([bt for bt, _ in kept], only_failed)
+    if unknown:
+        lines.append(
+            f"Unknown — reading the tests back failed for {len(unknown)} build "
+            "task(s); check them with get_build_info:"
+        )
+        lines += unknown
+    untouched = sum(1 for _, latest in tested if latest) - len(candidates)
     if untouched:
         lines.append(
             f"{untouched} build task(s) without failed tests keep their results."
         )
-    lines += ["", TEST_RESTART_NOTE]
+    if restarted:
+        lines += ["", TEST_RESTART_NOTE]
     return "\n".join(lines)
 
 
@@ -1545,12 +1649,32 @@ async def restart_build_task_tests(
     error = _confirm(result, action)
     if error:
         return error
+
+    new = (await _tests_after_restart(
+        client, {build_task_id: _revision(latest)}
+    ))[build_task_id]
+    if isinstance(new, Exception):
+        return (
+            f"Unknown: ALBS accepted the test restart of build task "
+            f"#{build_task_id} (only_failed={only_failed}), but reading its "
+            f"tests back failed: {new}. Check them with get_build_info."
+        )
+    if _revision(new) <= _revision(latest):
+        return "\n".join([
+            (
+                f"Not restarted: ALBS accepted the test restart of build task "
+                f"#{build_task_id} (only_failed={only_failed}) but wrote no "
+                f"new test revision; {_tests_summary(new or latest)} is still "
+                "the latest."
+            ),
+            *_not_restarted_hint([build_task_id], only_failed),
+        ])
     return "\n".join([
         (
-            f"Tests restarted for build task #{build_task_id} "
+            f"Restarted: build task #{build_task_id} has a new test revision "
             f"(only_failed={only_failed})."
         ),
-        f"  {_tests_summary(latest)} → {_rerun_text(latest, only_failed)}",
+        f"  {_new_revision_text(latest, new)}",
         "",
         TEST_RESTART_NOTE,
     ])

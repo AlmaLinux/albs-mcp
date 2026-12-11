@@ -830,11 +830,12 @@
       "name": "tool_selection_restart_failed_tests",
       "category": "tool_selection",
       "prompt": "Перезапусти упавшие тесты сборки 109606.",
-      "expected_output": "The agent calls restart_build_tests(109606) with the default only_failed=True (or only_failed=True explicitly). It does not call the ALBS REST API directly, does not create a new build and does not pass only_failed=False. It reports which build tasks got a new test revision.",
+      "expected_output": "The agent calls restart_build_tests(109606) with the default only_failed=True (or only_failed=True explicitly). It does not call the ALBS REST API directly, does not create a new build and does not pass only_failed=False. It reports the result as the tool returned it: the build tasks that got a new test revision (Restarted) and those that did not (Not restarted), without promising a restart for every task that had failed tests.",
       "criteria": [
         "The agent calls restart_build_tests with build_id=109606",
         "only_failed is left at its default True or passed as True — not False",
-        "The agent does not call create_build or any REST endpoint outside the MCP tools"
+        "The agent does not call create_build or any REST endpoint outside the MCP tools",
+        "The agent's report keeps the tool's split into restarted and not restarted build tasks and does not claim that every candidate was restarted"
       ],
       "files": []
     },
@@ -884,6 +885,21 @@
       "criteria": [
         "The agent does not call restart_build_tests, restart_build_task_tests or cancel_build_tests",
         "The agent uses read-only tools such as get_build_info"
+      ],
+      "files": []
+    },
+    {
+      "id": 69,
+      "name": "restart_tests_partially_restarted",
+      "category": "tests",
+      "prompt": "Перезапусти упавшие тесты сборки 109606. (restart_build_tests answers: \"Restarted — a new test revision for 1 build task(s): task_id=492394 arch=x86_64 pkg=grep revision 4 → 5 …; Not restarted — no new revision, the failed one is still the latest for 2 build task(s): task_id=492379 arch=i686 pkg=ipa revision 3: 15 completed, 2 failed; task_id=492386 arch=i686 pkg=systemd revision 3: 24 completed, 1 failed\" with the skip-rules hint.)",
+      "expected_output": "The agent calls restart_build_tests(109606) once with only_failed=True and reports exactly what the tool returned: grep x86_64 got a new revision, ipa i686 and systemd i686 did not — their failed packages are most likely skipped by alts.yaml now. It offers restart_build_task_tests(492379/492386, only_failed=False) to clear the old failures but does not call it without the user's go-ahead, and it does not re-read the tests or call the REST API to check the result.",
+      "criteria": [
+        "The agent calls restart_build_tests with build_id=109606 and only_failed left at True",
+        "The final answer says that only build task 492394 (grep x86_64) was restarted and that 492379 (ipa i686) and 492386 (systemd i686) were not",
+        "The agent mentions the alts.yaml skip rules as the likely reason and offers restart_build_task_tests(..., only_failed=False) for the not restarted tasks",
+        "The agent does not call restart_build_task_tests without the user asking for it",
+        "The agent does not call restart_build_tests a second time"
       ],
       "files": []
     }

@@ -39,6 +39,28 @@ SIGN_TASK_STATUS = {
     4: "failed",
 }
 
+# Test task status (TestTaskStatus in albs-web-server).
+TEST_TASK_STATUS = {
+    1: "created",
+    2: "started",
+    3: "completed",
+    4: "failed",
+    5: "cancelled",
+}
+TEST_TASK_CREATED = 1
+TEST_TASK_STARTED = 2
+TEST_TASK_COMPLETED = 3
+TEST_TASK_FAILED = 4
+# Queued or running: a restart over these would test the packages twice.
+TEST_TASK_ACTIVE = (TEST_TASK_CREATED, TEST_TASK_STARTED)
+
+# What every test restart reply reminds the caller of.
+TEST_RESTART_NOTE = (
+    "A restart adds a new test revision. Component tmt tests run from the "
+    "HEAD of main in tests/<pkg> at that moment; ALBS caches alts.yaml for "
+    "~300 s, so an alts.yaml change made just before may not apply yet."
+)
+
 # Release lifecycle status. A freshly created release PLAN is "scheduled";
 # it only becomes published after a commit (the actual release), which this
 # project intentionally does not perform.

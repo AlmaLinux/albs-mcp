@@ -164,6 +164,20 @@ def _cmd_sign_build(args: argparse.Namespace) -> None:
     _exec(cmd.sign_build(args.build_id, args.key_id))
 
 
+def _cmd_restart_tests(args: argparse.Namespace) -> None:
+    _exec(cmd.restart_build_tests(args.build_id, only_failed=not args.all))
+
+
+def _cmd_restart_task_tests(args: argparse.Namespace) -> None:
+    _exec(cmd.restart_build_task_tests(
+        args.build_task_id, only_failed=not args.all,
+    ))
+
+
+def _cmd_cancel_tests(args: argparse.Namespace) -> None:
+    _exec(cmd.cancel_build_tests(args.build_id))
+
+
 def _cmd_products(args: argparse.Namespace) -> None:
     _exec(cmd.get_products())
 
@@ -256,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "CLI for AlmaLinux Build System (build.almalinux.org). "
             "Investigate build failures, create builds, sign packages, "
-            "create release plans and errata."
+            "restart tests, create release plans and errata."
         ),
     )
     parser.add_argument(
@@ -539,6 +553,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sign key ID (default: 4; use sign-keys to list).",
     )
     p.set_defaults(func=_cmd_sign_build)
+
+    # ── restart-tests / restart-task-tests / cancel-tests ─────────────
+    p = sub.add_parser(
+        "restart-tests",
+        help="Restart the failed tests of a build on production ALBS (requires JWT).",
+        description=(
+            "Gives a new test revision to every build task whose latest tests "
+            "have a failure; tasks whose tests passed are left alone. Component "
+            "tmt tests run from HEAD of main in tests/<pkg>; ALBS caches "
+            "alts.yaml for ~300 s."
+        ),
+    )
+    p.add_argument("build_id", type=int)
+    p.add_argument(
+        "--all", action="store_true",
+        help="Rerun every test of those tasks, not only the failed ones.",
+    )
+    p.set_defaults(func=_cmd_restart_tests)
+
+    p = sub.add_parser(
+        "restart-task-tests",
+        help="Restart the tests of one build task on production ALBS (requires JWT).",
+    )
+    p.add_argument("build_task_id", type=int)
+    p.add_argument(
+        "--all", action="store_true",
+        help="Rerun every test of the task, not only the failed ones.",
+    )
+    p.set_defaults(func=_cmd_restart_task_tests)
+
+    p = sub.add_parser(
+        "cancel-tests",
+        help="Cancel the queued and running tests of a build (requires JWT).",
+    )
+    p.add_argument("build_id", type=int)
+    p.set_defaults(func=_cmd_cancel_tests)
 
     # ── products ──────────────────────────────────────────────────────
     p = sub.add_parser("products", help="List all products (release targets).")

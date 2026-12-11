@@ -11,6 +11,7 @@ import datetime
 import json
 import os
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
@@ -66,6 +67,13 @@ from .constants import (
     RH_BUGZILLA,
     RH_CVE_PAGE,
     SIGN_TASK_STATUS,
+    TEST_RESTART_NOTE,
+    TEST_TASK_ACTIVE,
+    TEST_TASK_COMPLETED,
+    TEST_TASK_CREATED,
+    TEST_TASK_FAILED,
+    TEST_TASK_STARTED,
+    TEST_TASK_STATUS,
 )
 
 _client: ALBSClient | None = None
@@ -1419,6 +1427,189 @@ async def sign_build(build_id: int, sign_key_id: int = 4) -> str:
         )
     except Exception as e:
         return _api_error("signing build", e)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Tests (ALTS)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _latest_tests(tests: list[dict]) -> list[dict]:
+    """The test tasks of the newest revision among ``tests``."""
+    if not tests:
+        return []
+    revision = max(t["revision"] for t in tests)
+    return [t for t in tests if t["revision"] == revision]
+
+
+def _tests_summary(tests: list[dict]) -> str:
+    """``revision 2: 3 failed, 12 completed`` for one revision's tests."""
+    counts = Counter(
+        TEST_TASK_STATUS.get(t["status"], f"unknown({t['status']})")
+        for t in tests
+    )
+    states = ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
+    return f"revision {tests[0]['revision']}: {states}"
+
+
+def _rerun_text(tests: list[dict], only_failed: bool) -> str:
+    if not only_failed:
+        return f"reruns all {len(tests)}"
+    rerun = sum(1 for t in tests if t["status"] != TEST_TASK_COMPLETED)
+    return f"reruns {rerun} of {len(tests)}, completed ones carried over"
+
+
+def _tests_busy(tests: list[dict]) -> bool:
+    return any(t["status"] in TEST_TASK_ACTIVE for t in tests)
+
+
+def _busy_error(what: str) -> str:
+    return (
+        f"Error: tests of {what} are still queued or running; a restart now "
+        "would test the same packages twice. Wait for them to finish, or "
+        "stop them with cancel_build_tests first."
+    )
+
+
+def _confirm(result: dict, action: str) -> str | None:
+    """An error string unless ALBS answered {"ok": true}."""
+    if isinstance(result, dict) and result.get("ok") is True:
+        return None
+    return f"Error: ALBS did not confirm {action} (response: {result!r})."
+
+
+async def restart_build_tests(build_id: int, only_failed: bool = True) -> str:
+    client = _get_client()
+    try:
+        build = await client.get_build(build_id)
+    except Exception as e:
+        return _api_error(f"getting build #{build_id}", e)
+
+    tested = [
+        (t, _latest_tests(t.get("test_tasks") or [])) for t in build["tasks"]
+    ]
+    targets = [
+        (t, latest) for t, latest in tested
+        if any(x["status"] == TEST_TASK_FAILED for x in latest)
+    ]
+    if not targets:
+        return (
+            f"Build #{build_id}: no build task has failed tests in its latest "
+            "test revision. ALBS restarts a build's tests only for such tasks, "
+            "so nothing was restarted.\n"
+            "To rerun one task's tests anyway: "
+            "restart_build_task_tests(build_task_id, only_failed=False)."
+        )
+    busy = [str(t["id"]) for t, latest in targets if _tests_busy(latest)]
+    if busy:
+        return _busy_error(
+            f"build #{build_id} (build tasks {', '.join(busy)})"
+        )
+
+    action = f"the test restart of build #{build_id}"
+    try:
+        result = await client.restart_build_tests(build_id, only_failed)
+    except Exception as e:
+        return _api_error(f"restarting tests of build #{build_id}", e)
+    error = _confirm(result, action)
+    if error:
+        return error
+
+    lines = [
+        f"Tests restarted for build #{build_id} (only_failed={only_failed}).",
+        f"New test revision for {len(targets)} build task(s):",
+    ]
+    for t, latest in targets:
+        pkg, _ = _task_package(t)
+        lines.append(
+            f"  task_id={t['id']}  arch={t['arch']:>10}  pkg={pkg}  "
+            f"{_tests_summary(latest)} → {_rerun_text(latest, only_failed)}"
+        )
+    untouched = sum(1 for _, latest in tested if latest) - len(targets)
+    if untouched:
+        lines.append(
+            f"{untouched} build task(s) without failed tests keep their results."
+        )
+    lines += ["", TEST_RESTART_NOTE]
+    return "\n".join(lines)
+
+
+async def restart_build_task_tests(
+    build_task_id: int, only_failed: bool = True
+) -> str:
+    client = _get_client()
+    try:
+        latest = await client.get_latest_test_tasks(build_task_id)
+    except Exception as e:
+        return _api_error(f"getting tests of build task #{build_task_id}", e)
+    if not latest:
+        return (
+            f"Error: build task #{build_task_id} has no tests — the ID is "
+            "unknown or the task was never tested. get_build_info lists a "
+            "build's task IDs."
+        )
+    if _tests_busy(latest):
+        return _busy_error(f"build task #{build_task_id}")
+    if only_failed and all(t["status"] == TEST_TASK_COMPLETED for t in latest):
+        return (
+            f"Build task #{build_task_id}: all {len(latest)} tests of revision "
+            f"{latest[0]['revision']} completed, so only_failed=True has "
+            "nothing to rerun and nothing was restarted. Pass "
+            "only_failed=False to rerun them all."
+        )
+
+    action = f"the test restart of build task #{build_task_id}"
+    try:
+        result = await client.restart_build_task_tests(
+            build_task_id, only_failed
+        )
+    except Exception as e:
+        return _api_error(f"restarting tests of build task #{build_task_id}", e)
+    error = _confirm(result, action)
+    if error:
+        return error
+    return "\n".join([
+        (
+            f"Tests restarted for build task #{build_task_id} "
+            f"(only_failed={only_failed})."
+        ),
+        f"  {_tests_summary(latest)} → {_rerun_text(latest, only_failed)}",
+        "",
+        TEST_RESTART_NOTE,
+    ])
+
+
+async def cancel_build_tests(build_id: int) -> str:
+    client = _get_client()
+    try:
+        build = await client.get_build(build_id)
+    except Exception as e:
+        return _api_error(f"getting build #{build_id}", e)
+
+    states: Counter[int] = Counter(
+        x["status"]
+        for t in build["tasks"]
+        for x in _latest_tests(t.get("test_tasks") or [])
+    )
+    queued, running = states[TEST_TASK_CREATED], states[TEST_TASK_STARTED]
+    if not queued and not running:
+        return f"Build #{build_id}: no queued or running tests, nothing to cancel."
+
+    action = f"the test cancellation of build #{build_id}"
+    try:
+        result = await client.cancel_build_tests(build_id)
+    except Exception as e:
+        return _api_error(f"cancelling tests of build #{build_id}", e)
+    error = _confirm(result, action)
+    if error:
+        return error
+    return (
+        f"Tests of build #{build_id} cancelled: {queued} queued test task(s) "
+        f"marked cancelled, ALTS asked to stop {running} running one(s) "
+        "(they turn cancelled once ALTS confirms).\n"
+        "Cancelled tests are not failed ones, so restart_build_tests skips "
+        "them: rerun them with restart_build_task_tests(build_task_id)."
+    )
 
 
 async def create_release_plan(

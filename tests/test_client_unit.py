@@ -1516,6 +1516,67 @@ async def test_sign_build_no_token(client_no_token):
         await client_no_token.sign_build(12345)
 
 
+# ── tests: restart / cancel ───────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_get_latest_test_tasks(client):
+    tests = [{"id": 1, "status": 4, "revision": 2}]
+    client._http.get = AsyncMock(return_value=_mock_response(tests))
+    assert await client.get_latest_test_tasks(100001) == tests
+    client._http.get.assert_awaited_once_with(f"{ALBS_API}/tests/100001/latest")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("only_failed,param", [(True, "true"), (False, "false")])
+async def test_restart_build_tests(client, only_failed, param):
+    client._http.put = AsyncMock(return_value=_mock_response({"ok": True}))
+    result = await client.restart_build_tests(12345, only_failed=only_failed)
+    assert result == {"ok": True}
+    args, kwargs = client._http.put.call_args
+    assert args == (f"{ALBS_API}/tests/build/12345/restart",)
+    assert kwargs["params"] == {"only_failed": param}
+    assert kwargs["headers"] == {"authorization": "Bearer test-token-123"}
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_defaults_to_only_failed(client):
+    client._http.put = AsyncMock(return_value=_mock_response({"ok": True}))
+    await client.restart_build_tests(12345)
+    assert client._http.put.call_args[1]["params"] == {"only_failed": "true"}
+
+
+@pytest.mark.asyncio
+async def test_restart_build_task_tests(client):
+    client._http.put = AsyncMock(return_value=_mock_response({"ok": True}))
+    await client.restart_build_task_tests(100001, only_failed=False)
+    args, kwargs = client._http.put.call_args
+    assert args == (f"{ALBS_API}/tests/build_task/100001/restart",)
+    assert kwargs["params"] == {"only_failed": "false"}
+    assert kwargs["headers"] == {"authorization": "Bearer test-token-123"}
+
+
+@pytest.mark.asyncio
+async def test_cancel_build_tests(client):
+    client._http.put = AsyncMock(return_value=_mock_response({"ok": True}))
+    await client.cancel_build_tests(12345)
+    args, kwargs = client._http.put.call_args
+    assert args == (f"{ALBS_API}/tests/build/12345/cancel",)
+    assert kwargs["headers"] == {"authorization": "Bearer test-token-123"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [
+    lambda c: c.restart_build_tests(12345),
+    lambda c: c.restart_build_task_tests(100001),
+    lambda c: c.cancel_build_tests(12345),
+])
+async def test_test_actions_need_token(client_no_token, call):
+    client_no_token._http.put = AsyncMock()
+    with pytest.raises(PermissionError):
+        await call(client_no_token)
+    client_no_token._http.put.assert_not_called()
+
+
 # ── log_path helpers ──────────────────────────────────────────────────
 
 def test_log_base_url(client):

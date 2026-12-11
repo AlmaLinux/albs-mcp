@@ -1,6 +1,7 @@
 """Unit tests for MCP server tools with mocked client."""
 from __future__ import annotations
 
+import copy
 import os
 import re
 from pathlib import Path
@@ -34,6 +35,9 @@ from albs_mcp.server import (
     search_builds,
     create_build,
     sign_build,
+    restart_build_tests,
+    restart_build_task_tests,
+    cancel_build_tests,
     delete_build,
     investigate_build,
     get_products,
@@ -1611,6 +1615,255 @@ async def test_sign_build_auth_error(mock_client):
     mock_client.sign_build = AsyncMock(side_effect=PermissionError("no jwt"))
     result = await sign_build(50000)
     assert "Auth error" in result
+
+
+# ── restart / cancel tests ────────────────────────────────────────────
+
+def _test_task(id: int, status: int, revision: int = 1) -> dict:
+    return {"id": id, "status": status, "revision": revision, "kind": "package"}
+
+
+def _tested_build(*task_tests: list[dict]) -> dict:
+    """SAMPLE_BUILD whose tasks carry the given test_tasks (in task order)."""
+    build = copy.deepcopy(SAMPLE_BUILD)
+    for task, tests in zip(build["tasks"], task_tests):
+        task["test_tasks"] = tests
+    return build
+
+
+@pytest.fixture
+def tests_client(mock_client):
+    mock_client.restart_build_tests = AsyncMock(return_value={"ok": True})
+    mock_client.restart_build_task_tests = AsyncMock(return_value={"ok": True})
+    mock_client.cancel_build_tests = AsyncMock(return_value={"ok": True})
+    return mock_client
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_restarts_tasks_with_failures(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        # failed in revision 1, passed after the restart — left alone
+        [_test_task(1, 4, 1), _test_task(2, 3, 2)],
+        # latest revision 2 has one failure of three
+        [_test_task(3, 4, 1), _test_task(4, 3, 2), _test_task(5, 4, 2),
+         _test_task(6, 3, 2)],
+        [],
+    ))
+    result = await restart_build_tests(50000)
+    tests_client.restart_build_tests.assert_awaited_once_with(50000, True)
+    assert "Tests restarted for build #50000 (only_failed=True)" in result
+    assert "task_id=300002" in result
+    assert "revision 2: 2 completed, 1 failed" in result
+    assert "reruns 1 of 3, completed ones carried over" in result
+    assert "task_id=300001" not in result
+    assert "1 build task(s) without failed tests keep their results" in result
+    assert "HEAD of main in tests/<pkg>" in result
+    assert "~300 s" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_all(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 4), _test_task(2, 3)], [], [],
+    ))
+    result = await restart_build_tests(50000, only_failed=False)
+    tests_client.restart_build_tests.assert_awaited_once_with(50000, False)
+    assert "(only_failed=False)" in result
+    assert "reruns all 2" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_nothing_failed(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 3)], [_test_task(2, 5)], [],
+    ))
+    result = await restart_build_tests(50000)
+    tests_client.restart_build_tests.assert_not_called()
+    assert "no build task has failed tests" in result
+    assert "nothing was restarted" in result
+    assert "restart_build_task_tests" in result
+    assert not result.startswith("Error")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active", [1, 2])
+async def test_restart_build_tests_refuses_while_running(tests_client, active):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 4), _test_task(2, active)], [], [],
+    ))
+    result = await restart_build_tests(50000)
+    tests_client.restart_build_tests.assert_not_called()
+    assert result.startswith("Error")
+    assert "300001" in result
+    assert "cancel_build_tests" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_build_not_found(tests_client):
+    tests_client.get_build = AsyncMock(side_effect=_http_status_error(404))
+    result = await restart_build_tests(1)
+    tests_client.restart_build_tests.assert_not_called()
+    assert result.startswith("Error")
+    assert "not found" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_auth_error(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 4)], [], [],
+    ))
+    tests_client.restart_build_tests = AsyncMock(
+        side_effect=PermissionError("no jwt")
+    )
+    result = await restart_build_tests(50000)
+    assert result.startswith("Auth error")
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_forbidden(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 4)], [], [],
+    ))
+    tests_client.restart_build_tests = AsyncMock(
+        side_effect=_http_status_error(403)
+    )
+    result = await restart_build_tests(50000)
+    assert result.startswith("Auth error")
+    assert "HTTP 403" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_tests_unconfirmed(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 4)], [], [],
+    ))
+    tests_client.restart_build_tests = AsyncMock(return_value={"ok": False})
+    result = await restart_build_tests(50000)
+    assert result.startswith("Error: ALBS did not confirm")
+
+
+@pytest.mark.asyncio
+async def test_restart_build_task_tests_tool(tests_client):
+    tests_client.get_latest_test_tasks = AsyncMock(return_value=[
+        _test_task(1, 4, 3), _test_task(2, 3, 3),
+    ])
+    result = await restart_build_task_tests(300002)
+    tests_client.restart_build_task_tests.assert_awaited_once_with(300002, True)
+    assert "Tests restarted for build task #300002 (only_failed=True)" in result
+    assert "revision 3: 1 completed, 1 failed" in result
+    assert "reruns 1 of 2" in result
+    assert "~300 s" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_task_tests_passed_only_failed(tests_client):
+    tests_client.get_latest_test_tasks = AsyncMock(return_value=[
+        _test_task(1, 3, 2), _test_task(2, 3, 2),
+    ])
+    result = await restart_build_task_tests(300002)
+    tests_client.restart_build_task_tests.assert_not_called()
+    assert "nothing was restarted" in result
+    assert "only_failed=False" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_task_tests_passed_all(tests_client):
+    tests_client.get_latest_test_tasks = AsyncMock(return_value=[
+        _test_task(1, 3, 2), _test_task(2, 3, 2),
+    ])
+    result = await restart_build_task_tests(300002, only_failed=False)
+    tests_client.restart_build_task_tests.assert_awaited_once_with(300002, False)
+    assert "reruns all 2" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_task_tests_cancelled_rerun(tests_client):
+    tests_client.get_latest_test_tasks = AsyncMock(return_value=[
+        _test_task(1, 5), _test_task(2, 3),
+    ])
+    result = await restart_build_task_tests(300002)
+    tests_client.restart_build_task_tests.assert_awaited_once_with(300002, True)
+    assert "reruns 1 of 2" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_task_tests_unknown_task(tests_client):
+    tests_client.get_latest_test_tasks = AsyncMock(return_value=[])
+    result = await restart_build_task_tests(999)
+    tests_client.restart_build_task_tests.assert_not_called()
+    assert result.startswith("Error")
+    assert "no tests" in result
+
+
+@pytest.mark.asyncio
+async def test_restart_build_task_tests_refuses_while_running(tests_client):
+    tests_client.get_latest_test_tasks = AsyncMock(return_value=[
+        _test_task(1, 4), _test_task(2, 2),
+    ])
+    result = await restart_build_task_tests(300002)
+    tests_client.restart_build_task_tests.assert_not_called()
+    assert result.startswith("Error")
+
+
+@pytest.mark.asyncio
+async def test_restart_build_task_tests_auth_error(tests_client):
+    tests_client.get_latest_test_tasks = AsyncMock(return_value=[
+        _test_task(1, 4),
+    ])
+    tests_client.restart_build_task_tests = AsyncMock(
+        side_effect=PermissionError("no jwt")
+    )
+    result = await restart_build_task_tests(300002)
+    assert result.startswith("Auth error")
+
+
+@pytest.mark.asyncio
+async def test_cancel_build_tests_tool(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 3, 1), _test_task(2, 1, 2), _test_task(3, 2, 2)],
+        [_test_task(4, 1)],
+        [],
+    ))
+    result = await cancel_build_tests(50000)
+    tests_client.cancel_build_tests.assert_awaited_once_with(50000)
+    assert "2 queued test task(s)" in result
+    assert "stop 1 running" in result
+    assert "restart_build_task_tests" in result
+
+
+@pytest.mark.asyncio
+async def test_cancel_build_tests_nothing_to_cancel(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        # queued in an old revision only — not active any more
+        [_test_task(1, 1, 1), _test_task(2, 3, 2)], [], [],
+    ))
+    result = await cancel_build_tests(50000)
+    tests_client.cancel_build_tests.assert_not_called()
+    assert "nothing to cancel" in result
+
+
+@pytest.mark.asyncio
+async def test_cancel_build_tests_auth_error(tests_client):
+    tests_client.get_build = AsyncMock(return_value=_tested_build(
+        [_test_task(1, 2)], [], [],
+    ))
+    tests_client.cancel_build_tests = AsyncMock(
+        side_effect=PermissionError("no jwt")
+    )
+    result = await cancel_build_tests(50000)
+    assert result.startswith("Auth error")
+
+
+@pytest.mark.asyncio
+async def test_test_tools_registered():
+    tools = {t.name: t for t in await mcp.list_tools()}
+    for name in ("restart_build_tests", "restart_build_task_tests"):
+        assert "PRODUCTION" in tools[name].description
+        only_failed = tools[name].input_schema["properties"]["only_failed"]
+        assert only_failed["default"] is True
+    assert "PRODUCTION" in tools["cancel_build_tests"].description
+    assert "tests/<pkg>" in tools["restart_build_tests"].description
+    assert "300 s" in tools["restart_build_tests"].description
 
 
 # ── delete_build ──────────────────────────────────────────────────────

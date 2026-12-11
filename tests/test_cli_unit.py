@@ -73,6 +73,9 @@ def test_parser_has_subcommands():
     assert "create-build" in choices
     assert "create-module-build" in choices
     assert "sign-build" in choices
+    assert "restart-tests" in choices
+    assert "restart-task-tests" in choices
+    assert "cancel-tests" in choices
 
 
 # ── platforms ─────────────────────────────────────────────────────────
@@ -548,6 +551,57 @@ def test_sign_build_custom_key():
         code, out = _invoke(["sign-build", "50000", "--key-id", "7"])
     assert code == 0
     mock.assert_awaited_once_with(50000, 7)
+
+
+# ── restart-tests / restart-task-tests / cancel-tests ─────────────────
+
+
+def test_restart_tests_only_failed_by_default():
+    with patch("albs_mcp._commands.restart_build_tests", new_callable=AsyncMock) as mock:
+        mock.return_value = "Tests restarted for build #50000"
+        code, out = _invoke(["restart-tests", "50000"])
+    assert code == 0
+    assert "Tests restarted" in out
+    mock.assert_awaited_once_with(50000, only_failed=True)
+
+
+def test_restart_tests_all():
+    with patch("albs_mcp._commands.restart_build_tests", new_callable=AsyncMock) as mock:
+        mock.return_value = "Tests restarted"
+        code, _ = _invoke(["restart-tests", "50000", "--all"])
+    assert code == 0
+    mock.assert_awaited_once_with(50000, only_failed=False)
+
+
+def test_restart_tests_error_exit_code():
+    with patch("albs_mcp._commands.restart_build_tests", new_callable=AsyncMock) as mock:
+        mock.return_value = "Error: tests of build #50000 are still queued or running"
+        code, _ = _invoke(["restart-tests", "50000"])
+    assert code == 1
+
+
+def test_restart_task_tests():
+    with patch("albs_mcp._commands.restart_build_task_tests", new_callable=AsyncMock) as mock:
+        mock.return_value = "Tests restarted for build task #300002"
+        code, _ = _invoke(["restart-task-tests", "300002"])
+    assert code == 0
+    mock.assert_awaited_once_with(300002, only_failed=True)
+
+
+def test_restart_task_tests_all():
+    with patch("albs_mcp._commands.restart_build_task_tests", new_callable=AsyncMock) as mock:
+        mock.return_value = "Tests restarted"
+        code, _ = _invoke(["restart-task-tests", "300002", "--all"])
+    assert code == 0
+    mock.assert_awaited_once_with(300002, only_failed=False)
+
+
+def test_cancel_tests():
+    with patch("albs_mcp._commands.cancel_build_tests", new_callable=AsyncMock) as mock:
+        mock.return_value = "Tests of build #50000 cancelled"
+        code, _ = _invoke(["cancel-tests", "50000"])
+    assert code == 0
+    mock.assert_awaited_once_with(50000)
 
 
 # ── token / log-dir options ──────────────────────────────────────────

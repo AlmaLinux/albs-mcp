@@ -1274,6 +1274,59 @@ class ALBSClient:
         r.raise_for_status()
         return r.json()
 
+    # ── Tests (ALTS) ──────────────────────────────────────────────────
+
+    async def get_latest_test_tasks(self, build_task_id: int) -> list[dict[str, Any]]:
+        """Test tasks of a build task's latest test revision. No auth.
+
+        ALBS answers an unknown build task with an empty list, not a 404.
+        """
+        r = await self._http.get(f"{ALBS_API}/tests/{build_task_id}/latest")
+        r.raise_for_status()
+        return r.json()
+
+    async def restart_build_tests(
+        self, build_id: int, only_failed: bool = True
+    ) -> dict[str, Any]:
+        """PUT /tests/build/{id}/restart. Requires JWT.
+
+        ALBS gives a new test revision only to the build tasks whose latest
+        revision has a failed test; only_failed=True carries the completed
+        tests of those tasks over instead of running them again.
+        """
+        r = await self._http.put(
+            f"{ALBS_API}/tests/build/{build_id}/restart",
+            params={"only_failed": str(only_failed).lower()},
+            headers=self._auth_headers,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    async def restart_build_task_tests(
+        self, build_task_id: int, only_failed: bool = True
+    ) -> dict[str, Any]:
+        """PUT /tests/build_task/{id}/restart. Requires JWT."""
+        r = await self._http.put(
+            f"{ALBS_API}/tests/build_task/{build_task_id}/restart",
+            params={"only_failed": str(only_failed).lower()},
+            headers=self._auth_headers,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    async def cancel_build_tests(self, build_id: int) -> dict[str, Any]:
+        """PUT /tests/build/{id}/cancel. Requires JWT.
+
+        ALBS cancels the queued test tasks and asks ALTS to stop the
+        running ones.
+        """
+        r = await self._http.put(
+            f"{ALBS_API}/tests/build/{build_id}/cancel",
+            headers=self._auth_headers,
+        )
+        r.raise_for_status()
+        return r.json()
+
     async def create_release(
         self,
         build_ids: list[int],

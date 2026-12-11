@@ -2,7 +2,7 @@
 name: albs-cli
 description: >-
   Use the `albs` CLI to work with AlmaLinux Build System (build.almalinux.org).
-  Investigate build failures, create builds, sign packages, create release plans
+  Investigate build failures, create builds, sign packages, restart tests, create release plans
   and AlmaLinux errata (advisories) via shell commands. Use whenever the user
   asks about ALBS builds, build failures, build logs, package building status,
   or wants to create/sign builds, create a release plan, or create errata for a
@@ -32,6 +32,9 @@ albs flavors                                # list platform flavors
 albs create-build PLATFORM PKG [PKG...]     # create build (requires JWT)
 albs create-module-build PLATFORM MODULE BRANCH --stream DEP:STREAM  # module build (requires JWT)
 albs sign-build BUILD_ID [--key-id N]       # sign build (requires JWT)
+albs restart-tests BUILD_ID [--all]         # restart failed tests of a build (requires JWT, production)
+albs restart-task-tests TASK_ID [--all]     # restart one build task's tests (requires JWT, production)
+albs cancel-tests BUILD_ID                  # cancel queued/running tests (requires JWT, production)
 albs products                               # list products (release targets)
 albs release-plan RELEASE_ID                # view an existing release plan
 albs create-release-plan BUILD_ID \         # create a release plan (requires JWT)
@@ -138,6 +141,16 @@ albs create-build AlmaLinux-10 https://dl.fedoraproject.org/.../pkg.src.rpm --fr
 4. ASK user to confirm key before signing.
 5. `albs sign-build BUILD_ID --key-id N`
 
+## Restarting tests
+
+These commands start or stop real test runs on production ALBS — run them only when the user asked for it.
+
+1. `albs build-info BUILD_ID` — task IDs and statuses.
+2. `albs restart-tests BUILD_ID` — a new test revision for every build task whose latest tests have a failure; tasks whose tests passed are left alone. By default only the failed/cancelled tests run again (completed ones are carried over); `--all` reruns every test of those tasks.
+3. `albs restart-task-tests TASK_ID [--all]` — one build task; also the way to rerun tests that passed (`--all`) or were cancelled.
+4. `albs cancel-tests BUILD_ID` — cancels queued tests and stops running ones. Cancelled tests are not failed ones: `restart-tests` skips them, use `restart-task-tests`.
+5. Component tmt tests run from the HEAD of `main` in `tests/<pkg>`, and ALBS caches `alts.yaml` for ~300 s — after pushing a test or alts.yaml fix, wait ~5 minutes before restarting. The restarts refuse while tests are still queued or running.
+
 ## Creating release plans
 
 This CLI can CREATE a release plan but NEVER performs the actual release (it does not commit/publish). Creating a plan is safe — ALBS records a "scheduled" release and computes which packages go where, but nothing is published.
@@ -178,7 +191,7 @@ albs errata ALSA-2026:A011
 ## Important
 
 - Read-only commands work without authentication.
-- Build/release-plan/errata creation, signing, and sign key listing require a JWT token.
+- Build/release-plan/errata creation, signing, test restarts/cancellation, and sign key listing require a JWT token.
 - `products`, `release-plan`, `errata`, `preview-errata` are read-only.
 - Build deletion is intentionally blocked.
 - Performing/committing a release is intentionally blocked — only release plans are created, never the actual release.

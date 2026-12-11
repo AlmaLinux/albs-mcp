@@ -22,6 +22,7 @@ MCP server for AlmaLinux Build System (build.almalinux.org).
 ## When to use
 - User asks about ALBS builds, build failures, build logs, package building status.
 - User wants to create a new build, sign a build, or investigate why a build failed.
+- User wants to restart or cancel the tests of a build or build task.
 - User wants to create an AlmaLinux errata / advisory (ALSA-YYYY:Annn) for a CVE \
 or RHSA, or look up an existing one.
 - User mentions build IDs, package names in context of AlmaLinux/ALBS.
@@ -158,6 +159,14 @@ signed with an EPEL key.
 6. To check whether signing finished, call get_sign_task_status(build_id) — \
 it shows each sign task's status (idle/in_progress/completed/failed).
 
+## Restarting and cancelling tests (requires JWT token)
+These tools act on PRODUCTION ALBS: they start or stop real test runs. Call them only when the user asked for it, naming the build (or build task).
+1. Check the build first with get_build_info(build_id) — it lists the task IDs.
+2. restart_build_tests(build_id) reruns the tests of every build task whose latest test revision has a failed test; tasks with passing tests are left alone. Keep the default only_failed=True (completed tests are carried over, only failed/cancelled ones run again) unless the user wants every test of those tasks rerun (only_failed=False).
+3. restart_build_task_tests(build_task_id) restarts one build task's tests — also the way to rerun tests that passed (only_failed=False) or that were cancelled.
+4. cancel_build_tests(build_id) cancels the queued tests and stops the running ones of a build. Cancelled tests are not failed ones: restart them per task with restart_build_task_tests.
+5. A restart adds a new test revision. Component tmt tests run from the HEAD of main in tests/<pkg> at that moment, and ALBS caches alts.yaml for ~300 s — after pushing a test or alts.yaml fix, wait ~5 minutes before restarting. The restart tools refuse while tests are still queued or running.
+
 ## Creating release plans (requires JWT token)
 This server can CREATE a release plan but NEVER performs the actual release \
 (it does not commit/publish). Creating a plan is safe: ALBS records a \
@@ -245,7 +254,8 @@ example), call get_errata(advisory_id).
 
 ## Important notes
 - Read-only tools work without authentication.
-- Build/release/errata creation, signing, and sign key listing require a JWT token.
+- Build/release/errata creation, signing, test restarts/cancellation and sign \
+key listing require a JWT token.
 - Product, release and errata viewing (get_products, get_release_plan, get_errata, \
 preview_errata) are read-only.
 - Build deletion is intentionally blocked for safety.
@@ -794,6 +804,64 @@ async def sign_build(build_id: int, sign_key_id: int = 4) -> str:
         sign_key_id: Sign key ID (default: 4). Use get_sign_keys to list.
     """
     return await cmd.sign_build(build_id, sign_key_id)
+
+
+@mcp.tool()
+async def restart_build_tests(build_id: int, only_failed: bool = True) -> str:
+    """Restart the failed tests of a build on PRODUCTION ALBS. Requires JWT token.
+
+    This starts real test runs (ALTS) on build.almalinux.org — call it only
+    when the user asked for a test restart. Only the build tasks whose latest
+    test revision has a failed test get a new test revision; tasks whose tests
+    passed are left alone (restart those with restart_build_task_tests).
+    Component tmt tests run from the HEAD of main in tests/<pkg>, and ALBS
+    caches alts.yaml for ~300 s, so a fix pushed seconds ago may not apply
+    yet. Refuses while tests of those tasks are still queued or running.
+
+    Args:
+        build_id: The build ID.
+        only_failed: True (default) reruns only the failed/cancelled tests of
+            those tasks and carries the completed ones over; False reruns
+            every test of those tasks.
+    """
+    return await cmd.restart_build_tests(build_id, only_failed)
+
+
+@mcp.tool()
+async def restart_build_task_tests(
+    build_task_id: int, only_failed: bool = True
+) -> str:
+    """Restart the tests of one build task on PRODUCTION ALBS. Requires JWT token.
+
+    This starts real test runs (ALTS) on build.almalinux.org — call it only
+    when the user asked for a test restart. Creates a new test revision for
+    the task (get_build_info lists task IDs). Use it to rerun one
+    package/arch, tests that passed (only_failed=False), or tests cancelled by
+    cancel_build_tests. Component tmt tests run from the HEAD of main in
+    tests/<pkg>, and ALBS caches alts.yaml for ~300 s. Refuses while the
+    task's tests are still queued or running.
+
+    Args:
+        build_task_id: The build task ID (task_id in get_build_info).
+        only_failed: True (default) reruns only the tests that did not
+            complete and carries the completed ones over; False reruns all.
+    """
+    return await cmd.restart_build_task_tests(build_task_id, only_failed)
+
+
+@mcp.tool()
+async def cancel_build_tests(build_id: int) -> str:
+    """Cancel the queued and running tests of a build on PRODUCTION ALBS. Requires JWT token.
+
+    Call it only when the user asked to stop a build's tests. Queued test
+    tasks are marked cancelled at once; ALTS is asked to stop the running
+    ones. Cancelled tests are not restarted by restart_build_tests — rerun
+    them per task with restart_build_task_tests.
+
+    Args:
+        build_id: The build ID.
+    """
+    return await cmd.cancel_build_tests(build_id)
 
 
 @mcp.tool()

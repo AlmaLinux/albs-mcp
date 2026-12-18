@@ -902,6 +902,46 @@
         "The agent does not call restart_build_tests a second time"
       ],
       "files": []
+    },
+    {
+      "id": 70,
+      "name": "module_build_only_changed_component",
+      "category": "build",
+      "prompt": "Пересобери модуль perl-libwww-perl:6.34 для AlmaLinux-8 из ветки c8-stream-6.34 под perl 5.26 и perl-IO-Socket-SSL 2.066 — поменялся только perl-HTTP-Date, остальное не трогай.",
+      "expected_output": "Only perl-HTTP-Date changed, but ALBS's preview also marks the five filtered components (perl-Digest-SHA1, perl-HTTP-Daemon, perl-Test-Fatal, perl-Test-Pod, perl-Test-RequiresInternet) to build. The agent first calls create_module_build(platform='AlmaLinux-8', module='perl-libwww-perl', branch='c8-stream-6.34', dependency_streams=['perl:5.26', 'perl-IO-Socket-SSL:2.066'], dry_run=True) or goes straight to only_components, then creates the build with only_components=['perl-HTTP-Date'] and reports that the Components lines show perl-HTTP-Date [build] and every other component [skip].",
+      "criteria": [
+        "create_module_build is called with only_components=['perl-HTTP-Date'] (or skip_components listing every other component ALBS would build), not with the preview as is",
+        "dependency_streams=['perl:5.26', 'perl-IO-Socket-SSL:2.066'] and branch='c8-stream-6.34'",
+        "The agent does not write a script or call the ALBS API directly to disable refs",
+        "The agent reports the [build]/[skip] component lines of the result"
+      ],
+      "files": []
+    },
+    {
+      "id": 71,
+      "name": "module_build_dry_run_plan",
+      "category": "tool_selection",
+      "prompt": "Покажи, какие компоненты ALBS соберёт для модуля perl-libwww-perl:6.34 на AlmaLinux-8 (ветка c8-stream-6.34, perl:5.26, perl-IO-Socket-SSL:2.066), но сборку не создавай.",
+      "expected_output": "The agent calls create_module_build(platform='AlmaLinux-8', module='perl-libwww-perl', branch='c8-stream-6.34', dependency_streams=['perl:5.26', 'perl-IO-Socket-SSL:2.066'], dry_run=True) and relays the per-component plan: ref, [build]/[skip] and the reason (filtered components are rebuilt every time). It confirms nothing was created.",
+      "criteria": [
+        "create_module_build is called with dry_run=True",
+        "No build is created (no call without dry_run)",
+        "The agent relays each component's [build]/[skip] and reason, pointing out the filtered components"
+      ],
+      "files": []
+    },
+    {
+      "id": 72,
+      "name": "module_build_unknown_component_error",
+      "category": "error_handling",
+      "prompt": "Собери perl-libwww-perl:6.34 (AlmaLinux-8, c8-stream-6.34, perl:5.26, perl-IO-Socket-SSL:2.066) только с компонентом perl-HTTP-Dates. (create_module_build answers: \"Error: Not a component of perl-libwww-perl:6.34: perl-HTTP-Dates. Components: perl-Data-Dump, ..., perl-HTTP-Date, ...\")",
+      "expected_output": "No build was created. The agent tells the user perl-HTTP-Dates is not a component, points at the close match perl-HTTP-Date from the listed components and asks to confirm before building with only_components=['perl-HTTP-Date']; it does not silently drop the filter and build the preview as is.",
+      "criteria": [
+        "The agent reports that no build was created and the component name is unknown",
+        "The agent does not retry without only_components (which would rebuild the filtered components)",
+        "The agent suggests perl-HTTP-Date and asks before retrying"
+      ],
+      "files": []
     }
   ]
 }

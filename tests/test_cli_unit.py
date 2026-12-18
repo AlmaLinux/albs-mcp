@@ -899,3 +899,40 @@ def test_create_module_build_error_exit_code():
         ])
     assert code != 0
     assert mock.call_args[1]["dependency_streams"] is None
+
+
+def test_create_module_build_component_choice_and_dry_run():
+    with patch("albs_mcp._commands.create_module_build", new_callable=AsyncMock) as mock:
+        mock.return_value = "Module build plan (dry run) — NOTHING was created."
+        code, out = _invoke([
+            "create-module-build", "AlmaLinux-8", "perl-libwww-perl", "c8-stream-6.34",
+            "--stream", "perl:5.26", "--stream", "perl-IO-Socket-SSL:2.066",
+            "--only-component", "perl-HTTP-Date", "--dry-run",
+        ])
+    assert code == 0
+    assert "dry run" in out
+    kw = mock.call_args[1]
+    assert kw["only_components"] == ["perl-HTTP-Date"]
+    assert kw["skip_components"] is None
+    assert kw["dry_run"] is True
+
+
+def test_create_module_build_skip_components_default_not_dry_run():
+    with patch("albs_mcp._commands.create_module_build", new_callable=AsyncMock) as mock:
+        mock.return_value = "Module build created successfully!"
+        _invoke([
+            "create-module-build", "AlmaLinux-8", "perl-libwww-perl", "c8-stream-6.34",
+            "--skip-component", "perl-Test-Pod", "--skip-component", "perl-Test-Fatal",
+        ])
+    kw = mock.call_args[1]
+    assert kw["skip_components"] == ["perl-Test-Pod", "perl-Test-Fatal"]
+    assert kw["only_components"] is None
+    assert kw["dry_run"] is False
+
+
+def test_create_module_build_only_and_skip_are_exclusive():
+    with pytest.raises(SystemExit):
+        build_parser().parse_args([
+            "create-module-build", "AlmaLinux-8", "m", "b",
+            "--only-component", "a", "--skip-component", "b",
+        ])

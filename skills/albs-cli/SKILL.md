@@ -113,6 +113,20 @@ A dependency the template leaves without a stream (`perl: []`) must get one via
 `--stream`; the command refuses otherwise (mock would fail with
 `missing groups or modules: perl:`).
 
+ALBS's preview rebuilds every component it finds no released packages for —
+including, every time, components whose rpm is in the modulemd `filter`. When
+only some components changed, look at the plan first (`--dry-run` creates
+nothing and prints each component as `[build]`/`[skip]` with the reason), then
+build just those with `--only-component` (or leave some out with
+`--skip-component`; not both). Component names are the `rpms/<name>` repos.
+
+```bash
+albs create-module-build AlmaLinux-8 perl-libwww-perl c8-stream-6.34 \
+    --stream perl:5.26 --stream perl-IO-Socket-SSL:2.066 --dry-run
+albs create-module-build AlmaLinux-8 perl-libwww-perl c8-stream-6.34 \
+    --stream perl:5.26 --stream perl-IO-Socket-SSL:2.066 --only-component perl-HTTP-Date
+```
+
 ## Building EPEL packages
 
 When building from EPEL SRPMs (dl.fedoraproject.org/pub/epel/), pass the URLs

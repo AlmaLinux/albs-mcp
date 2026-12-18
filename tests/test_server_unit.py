@@ -200,6 +200,12 @@ def mock_client():
                 },
             ],
         },
+        [
+            {"component": "perl-DBI", "git_ref": "c8-stream-1.641", "build": True,
+             "reason": "ALBS preview: no released build of this ref"},
+            {"component": "perl-Foo", "git_ref": "c8-stream-1.641", "build": False,
+             "reason": "ALBS preview: already built, reuses 2 released package(s)"},
+        ],
     ))
     client.sign_build = AsyncMock(return_value={"id": 888, "status": 1})
     client.get_platform_ids = AsyncMock(return_value={
@@ -3934,7 +3940,10 @@ async def test_create_module_build_tool(mock_client):
     assert "Buildrequires: perl:5.26" in result
     assert "perl-DBI:1.641, perl-DBI-devel:1.641, perl:5.26" in result
     assert "Components (1/2 to build)" in result
-    assert "perl-Foo c8-stream-1.641  [skip (already built)]" in result
+    assert ("perl-DBI c8-stream-1.641  [build] ALBS preview: no released build "
+            "of this ref") in result
+    assert ("perl-Foo c8-stream-1.641  [skip] ALBS preview: already built, "
+            "reuses 2 released package(s)") in result
     kw = mock_client.create_module_build.call_args[1]
     assert kw["module_url"] == "https://git.almalinux.org/modules/perl-DBI.git"
     assert kw["branch"] == "c8-stream-1.641"
@@ -4006,6 +4015,124 @@ async def test_create_module_build_tool_registered():
     assert "create_module_build" in tools
     props = tools["create_module_build"].input_schema["properties"]
     assert "dependency_streams" in props
+    assert {"only_components", "skip_components", "dry_run"} <= set(props)
+
+
+@pytest.mark.asyncio
+async def test_create_module_build_tool_passes_component_choice(mock_client):
+    await create_module_build(
+        platform="AlmaLinux-8", module="perl-libwww-perl", branch="c8-stream-6.34",
+        dependency_streams=["perl:5.26"], only_components=[" perl-HTTP-Date ", ""],
+    )
+    kw = mock_client.create_module_build.call_args[1]
+    assert kw["only_components"] == ["perl-HTTP-Date"]
+    assert kw["skip_components"] is None
+    await create_module_build(
+        platform="AlmaLinux-8", module="perl-libwww-perl", branch="c8-stream-6.34",
+        dependency_streams=["perl:5.26"], skip_components=["perl-Test-Pod"],
+    )
+    kw = mock_client.create_module_build.call_args[1]
+    assert kw["skip_components"] == ["perl-Test-Pod"]
+    assert kw["only_components"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_module_build_tool_dry_run_creates_nothing(mock_client):
+    _, task, plan = mock_client.create_module_build.return_value
+    mock_client.plan_module_build = AsyncMock(return_value=(
+        {"platforms": [{"name": "AlmaLinux-8", "arch_list": ["x86_64", "i686"]}],
+         "tasks": [task]},
+        plan,
+    ))
+    result = await create_module_build(
+        platform="AlmaLinux-8", module="perl-DBI", branch="c8-stream-1.641",
+        dependency_streams=["perl:5.26"], dry_run=True,
+    )
+    mock_client.create_module_build.assert_not_called()
+    kw = mock_client.plan_module_build.call_args[1]
+    assert kw["module_url"] == "https://git.almalinux.org/modules/perl-DBI.git"
+    assert kw["dependency_streams"] == ["perl:5.26"]
+    assert result.startswith("Module build plan (dry run) — NOTHING was created.")
+    assert "Platform: AlmaLinux-8 (x86_64, i686)" in result
+    assert "Build ID" not in result
+    assert "Components (1/2 to build)" in result
+    assert "perl-Foo c8-stream-1.641  [skip] ALBS preview: already built" in result
+    assert result.endswith("To create it, repeat the same request without dry run.")
+
+
+@pytest.mark.asyncio
+async def test_create_module_build_tool_dry_run_error(mock_client):
+    mock_client.plan_module_build = AsyncMock(side_effect=ValueError(
+        "Not a component of perl-libwww-perl:6.34: perl-HTTP-Dates."
+    ))
+    result = await create_module_build(
+        platform="AlmaLinux-8", module="perl-libwww-perl", branch="c8-stream-6.34",
+        only_components=["perl-HTTP-Dates"], dry_run=True,
+    )
+    assert result == "Error: Not a component of perl-libwww-perl:6.34: perl-HTTP-Dates."
+
+
+def _lwp_albs_client(tmp_path, monkeypatch, build_id=None):
+    """A real ALBSClient answering the perl-libwww-perl:6.34 preview."""
+    from albs_mcp.client import ALBSClient
+    from tests.test_client_unit import AL8_PLATFORM, LWP_PREVIEW, _mock_response
+
+    monkeypatch.setenv("ALBS_LOG_DIR", str(tmp_path))
+    client = ALBSClient(jwt_token="t")
+    client._platforms_cache = {"AlmaLinux-8": AL8_PLATFORM["arch_list"]}
+    client.get_platforms = AsyncMock(return_value=[AL8_PLATFORM])
+    answers = [_mock_response(LWP_PREVIEW)]
+    if build_id:
+        answers.append(_mock_response({"id": build_id, "created_at": "2026-12-18T00:00:00"}))
+    client._http.post = AsyncMock(side_effect=answers)
+    commands_module._client = client
+    return client
+
+
+@pytest.mark.asyncio
+async def test_create_module_build_perl_libwww_perl_dry_run(tmp_path, monkeypatch):
+    """The 2026-12-18 rebuild: the preview alone would build 5 filtered components too."""
+    client = _lwp_albs_client(tmp_path, monkeypatch)
+    result = await create_module_build(
+        platform="AlmaLinux-8", module="perl-libwww-perl", branch="c8-stream-6.34",
+        dependency_streams=["perl:5.26", "perl-IO-Socket-SSL:2.066"], dry_run=True,
+    )
+    assert client._http.post.await_count == 1
+    assert "Components (6/8 to build)" in result
+    assert ("perl-Test-Pod c8-stream-6.34  [build] ALBS preview: rpm is in the "
+            "modulemd filter, never released, so ALBS always rebuilds it") in result
+    assert "perl-HTTP-Date c8-stream-6.34  [build] ALBS preview: no released build" in result
+
+
+@pytest.mark.asyncio
+async def test_create_module_build_perl_libwww_perl_only_changed_component(tmp_path, monkeypatch):
+    client = _lwp_albs_client(tmp_path, monkeypatch, build_id=116579)
+    result = await create_module_build(
+        platform="AlmaLinux-8", module="perl-libwww-perl", branch="c8-stream-6.34",
+        dependency_streams=["perl:5.26", "perl-IO-Socket-SSL:2.066"],
+        only_components=["perl-HTTP-Date"],
+    )
+    assert "Build ID: 116579" in result
+    assert "Components (1/8 to build)" in result
+    assert "perl-HTTP-Date c8-stream-6.34  [build] user: only_components" in result
+    assert ("perl-HTTP-Daemon c8-stream-6.34  [skip] user: not in only_components; "
+            "ALBS would build it — the module gets no rpms of it (filtered, never shipped)") in result
+    assert ("perl-Data-Dump c8-stream-6.34  [skip] user: not in only_components; "
+            "reuses 2 released package(s)") in result
+    refs = client._http.post.call_args_list[1][1]["json"]["tasks"][0]["refs"]
+    assert [r["url"].rsplit("/", 1)[1] for r in refs if r["enabled"]] == ["perl-HTTP-Date.git"]
+
+
+@pytest.mark.asyncio
+async def test_create_module_build_perl_libwww_perl_unknown_component(tmp_path, monkeypatch):
+    client = _lwp_albs_client(tmp_path, monkeypatch, build_id=1)
+    result = await create_module_build(
+        platform="AlmaLinux-8", module="perl-libwww-perl", branch="c8-stream-6.34",
+        dependency_streams=["perl:5.26", "perl-IO-Socket-SSL:2.066"],
+        skip_components=["perl-Test-Pods"],
+    )
+    assert result.startswith("Error: Not a component of perl-libwww-perl:6.34: perl-Test-Pods.")
+    assert client._http.post.await_count == 1  # no build posted
 
 
 # ── create_build: per-package git refs ────────────────────────────────

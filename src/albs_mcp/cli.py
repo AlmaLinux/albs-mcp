@@ -157,6 +157,9 @@ def _cmd_create_module_build(args: argparse.Namespace) -> None:
         linked_builds=args.linked_build or None,
         independent_tasks=args.independent_tasks,
         component_refs=args.component_ref or None,
+        only_components=args.only_component or None,
+        skip_components=args.skip_component or None,
+        dry_run=args.dry_run,
     ))
 
 
@@ -541,6 +544,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--component-ref", action="append", default=[],
         help='Build a component from this ref and build it even if ALBS would reuse it, '
              'e.g. "php=a8-stream-7.4" (repeat).',
+    )
+    comp = p.add_mutually_exclusive_group()
+    comp.add_argument(
+        "--only-component", action="append", default=[],
+        help="Build only this component, skip all others (repeat), "
+             "e.g. perl-HTTP-Date.",
+    )
+    comp.add_argument(
+        "--skip-component", action="append", default=[],
+        help="Do not build this component (repeat); the rest as ALBS's preview says.",
+    )
+    p.add_argument(
+        "--dry-run", action="store_true",
+        help="Show the per-component plan ([build]/[skip] and why); create nothing.",
     )
     p.set_defaults(func=_cmd_create_module_build)
 

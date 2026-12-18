@@ -128,6 +128,17 @@ component must build from (or its a-branch carries the change), pass \
 component_refs=["php=a8-stream-7.4"]: the ref replaces the preview's and the \
 component is built even when ALBS would reuse it. Check the result's \
 "Components" lines show the intended refs.
+5. ALBS's preview marks a component to build when it finds no released \
+packages of its ref — and EVERY component whose rpm is in the modulemd \
+`filter` (never shipped, so never "released"), even when unchanged. When the \
+user rebuilds a module for a change in some components only, call \
+create_module_build(..., dry_run=True) first: it creates nothing and lists \
+each component as [build]/[skip] with the reason. Then build just the changed \
+ones with only_components=["perl-HTTP-Date"] (or drop unwanted ones with \
+skip_components=[...]) and show the plan to the user when it differs from \
+what they asked. Skipped components are not rebuilt; the module takes ALBS's \
+released packages of them (none for filtered ones — they are not shipped). \
+Component names are the rpms/<name> repos; an unknown name is an error.
 
 ## Building EPEL packages (SRPMs from dl.fedoraproject.org/pub/epel/)
 Pass the SRPM URLs with from_srpm=True and the platform, and leave flavors, \
@@ -732,15 +743,25 @@ async def create_module_build(
     linked_builds: list[int] | None = None,
     independent_tasks: bool = False,
     component_refs: list[str] | None = None,
+    only_components: list[str] | None = None,
+    skip_components: list[str] | None = None,
+    dry_run: bool = False,
 ) -> str:
     """Create a MODULE build on ALBS (modular stream, e.g. perl-DBI:1.641 on
     AlmaLinux-8). Requires JWT token.
 
     Does what the web UI does for a module: reads modules.yaml of the module
-    branch via ALBS's module preview, builds every component ref, and lets
+    branch via ALBS's module preview, builds the components the preview
+    marks (or the ones you choose, like the UI's module editor), and lets
     ALBS compute module version, context and the .module_elX... dist.
     One module per build. Do NOT use create_build(modules=[...]) for this —
     that only enables modules in mock for a plain package build.
+
+    The result lists every component as "[build]" or "[skip]" with the git
+    ref and why: the ALBS preview (not released yet / already built, or rpm
+    in the modulemd filter — ALBS rebuilds those EVERY time) or the user
+    parameter that decided. A skipped component is not built; the module
+    gets ALBS's released packages of it (none for a filtered one).
 
     Args:
         platform: Target platform with modularity (AlmaLinux-8, AlmaLinux-9).
@@ -771,6 +792,17 @@ async def create_module_build(
                 ALBS's preview gives the a-branch only to components with an
                 autopatch/<name> repo; a package patched straight in rpms/
                 (php) comes with its c-branch. Each ref must exist in git.
+        only_components: Build exactly these components (even ones ALBS would
+                reuse) and skip all the others, e.g. ["perl-HTTP-Date"]. Names
+                are the component repos (rpms/<name>); unknown ones are an
+                error listing the components. component_refs entries are
+                built too.
+        skip_components: Do not build these components; the others as the
+                preview says, e.g. the filtered ["perl-Test-Pod"]. Not with
+                only_components or with a component_refs entry.
+        dry_run: Show the plan (dependencies, each component's ref,
+                [build]/[skip] and why) and create NOTHING. Same validation
+                as a real call.
     """
     return await cmd.create_module_build(
         platform=platform,
@@ -788,6 +820,9 @@ async def create_module_build(
         linked_builds=linked_builds,
         independent_tasks=independent_tasks,
         component_refs=component_refs,
+        only_components=only_components,
+        skip_components=skip_components,
+        dry_run=dry_run,
     )
 
 

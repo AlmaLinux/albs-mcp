@@ -30,7 +30,7 @@ Two ways to use:
 ### With a JWT token (authenticated)
 
 - **Create builds** — specify packages, platform(s), branch/tag/SRPM. Supports multiple platforms in a single build (e.g. AlmaLinux-8 + AlmaLinux-9). Architectures default to each platform's full list on ALBS unless you override. Supports custom Git URLs for repos outside `git.almalinux.org` (e.g. GitHub, GitLab). One build can mix git refs: `branch` is every package's default and `package_refs` (`mod_http2=c8`) gives a package its own branch or tag, checked on `git.almalinux.org`. Supports all mkbuild.py options: linked builds, mock definitions, excludes, flavors, secureboot, modules, with/without. Per-package overrides from [build_configs](https://git.almalinux.org/almalinux/build_configs) (extra flavors, Secure Boot, linked builds, per-task mock options) are checked and applied automatically.
-- **Create module builds** — build a modular stream (e.g. `perl-DBI:1.641` on AlmaLinux-8) exactly like the web UI: ALBS's module preview reads `modules.yaml` of the module branch, every component is built, and ALBS computes module version, context and the `.module_el8…` dist. Dependencies the template leaves without a stream (`perl: []`) must be given one (`dependency_streams=["perl:5.26"]`, one build per stream) — the tool refuses otherwise instead of producing a build that fails with `missing groups or modules: perl:`.
+- **Create module builds** — build a modular stream (e.g. `perl-DBI:1.641` on AlmaLinux-8) exactly like the web UI: ALBS's module preview reads `modules.yaml` of the module branch, every component is built, and ALBS computes module version, context and the `.module_el8…` dist. Dependencies the template leaves without a stream (`perl: []`) must be given one (`dependency_streams=["perl:5.26"]`, one build per stream) — the tool refuses otherwise instead of producing a build that fails with `missing groups or modules: perl:`. Per component, like the UI's module editor: build only some (`only_components`), skip some (`skip_components`), or build one from another branch/tag (`component_refs`). `dry_run=True` shows the plan — each component's ref, `[build]`/`[skip]` and why (ALBS preview or your override) — and creates nothing.
 - **Sign builds** — create sign tasks with a chosen key.
 - **Restart and cancel tests** — on production ALBS: rerun the failed tests of a build (`restart_build_tests`; the candidates are the build tasks whose latest test revision has a failure), rerun one build task's tests (`restart_build_task_tests`, also for tests that passed or were cancelled), or cancel a build's queued and running tests (`cancel_build_tests`). `only_failed=True` by default: completed tests are carried over, only the rest run again. A restart adds a new test revision; component tmt tests run from the HEAD of `main` in `tests/<pkg>`, and ALBS caches `alts.yaml` for ~300 s. The restarts refuse while tests are still queued or running. After the call they read the tests back and report what ALBS actually did: the build tasks that got a new revision ("Restarted") and those that did not ("Not restarted" — ALBS re-applies the `alts.yaml` skip rules first and writes no revision when nothing is left to run; a full restart with `only_failed=False` clears such old failures).
 - **List sign keys** — see available keys with IDs and platform mappings.
@@ -164,6 +164,11 @@ albs create-build AlmaLinux-10 \
 # Module build: one per dependency stream (perl-DBI:1.641 against perl:5.26)
 albs create-module-build AlmaLinux-8 perl-DBI c8-stream-1.641 --stream perl:5.26
 
+# Module rebuild of one changed component: check the plan, then build only it
+albs create-module-build AlmaLinux-8 perl-libwww-perl c8-stream-6.34 \
+    --stream perl:5.26 --stream perl-IO-Socket-SSL:2.066 \
+    --only-component perl-HTTP-Date --dry-run
+
 # Independent tasks (disable the default sequential per-platform task chain,
 # so packages build in parallel within each platform)
 albs create-build AlmaLinux-9 bash glibc openssl --branch c9s --independent-tasks
@@ -240,7 +245,7 @@ Run `albs --help` or `albs <command> --help` for full usage.
 |---|---|
 | `get_sign_keys` | List sign keys: ID, name, GPG keyid, active status, platform mappings |
 | `create_build` | Create a build: packages or custom Git URLs + platform(s) + branch/tag/srpm, with all mock options. `package_refs` (`mod_http2=c8`) gives single packages their own branch or tag (checked in git) over the build's `branch` |
-| `create_module_build` | Create a module build: module repo + branch (`c8-stream-1.641`) + platform + `dependency_streams` (`perl:5.26`); payload as the web UI sends it. `component_refs` (`php=a8-stream-7.4`) builds a component from another branch/tag than the preview's (checked in git) and forces it over ALBS's "reuse" |
+| `create_module_build` | Create a module build: module repo + branch (`c8-stream-1.641`) + platform + `dependency_streams` (`perl:5.26`); payload as the web UI sends it. `component_refs` (`php=a8-stream-7.4`) builds a component from another branch/tag than the preview's (checked in git) and forces it over ALBS's "reuse"; `only_components` builds just the named components, `skip_components` leaves the named ones out (names checked against the module). `dry_run=True` returns the per-component plan without creating a build. The result lists every component as `[build]`/`[skip]` with its ref and the reason |
 | `sign_build` | Create a sign task for a build with a chosen key |
 | `restart_build_tests` | **Production:** restart the tests of a build — the candidates are the build tasks whose latest tests have a failure. `only_failed=True` (default) reruns only failed/cancelled tests; `False` reruns all tests of those tasks. Refuses while tests are queued or running. Reports which candidates got a new revision and which did not (all their failed packages skipped by `alts.yaml` now) |
 | `restart_build_task_tests` | **Production:** restart the tests of one build task (`build_task_id`, `only_failed=True` by default) — also reruns tests that passed (`only_failed=False`) or were cancelled. Reports whether ALBS wrote a new revision |
@@ -364,6 +369,28 @@ create_module_build(platform="AlmaLinux-8", module="php", branch="c8-stream-7.4"
 albs create-module-build AlmaLinux-8 php c8-stream-7.4 --component-ref php=a8-stream-7.4
 ```
 
+### Choosing the components to build
+
+ALBS's preview marks a component to build when it finds no released packages of its ref. A component whose rpm is in the modulemd `filter` is never released, so the preview marks it on **every** rebuild, changed or not — rebuilding perl-libwww-perl:6.34 for a perl-HTTP-Date change also rebuilt perl-Digest-SHA1, perl-HTTP-Daemon, perl-Test-Fatal, perl-Test-Pod and perl-Test-RequiresInternet. Look at the plan first, then pick the components:
+```
+create_module_build(platform="AlmaLinux-8", module="perl-libwww-perl", branch="c8-stream-6.34",
+                    dependency_streams=["perl:5.26", "perl-IO-Socket-SSL:2.066"], dry_run=True)
+#   Components (6/25 to build):
+#     - perl-Digest-SHA1 c8-stream-6.34  [build] ALBS preview: rpm is in the modulemd filter, never released, so ALBS always rebuilds it
+#     - perl-HTTP-Date c8-stream-6.34  [build] ALBS preview: no released build of this ref
+#     - perl-Data-Dump c8-stream-6.34  [skip] ALBS preview: already built, reuses 2 released package(s)
+#     ...
+create_module_build(platform="AlmaLinux-8", module="perl-libwww-perl", branch="c8-stream-6.34",
+                    dependency_streams=["perl:5.26", "perl-IO-Socket-SSL:2.066"],
+                    only_components=["perl-HTTP-Date"])
+```
+
+- `only_components` — build exactly these (also ones ALBS would reuse), skip all others; `component_refs` entries are built as well.
+- `skip_components` — leave these out, the rest as the preview says. Not together with `only_components`, and not for a component that has a `component_refs` entry.
+- Names are the component repos (`rpms/<name>`); an unknown name, or a choice that leaves nothing to build, is an error. A component to build whose branch does not exist is an error too — skip it or give it a ref.
+- A skipped component is not built (`refs[].enabled = false`, as the UI's "Disable build item"). ALBS fills the module with the packages of it that it knows released (the preview's `added_artifacts`, plus the newest ones Beholder has). A filtered component has none, so the new module lists no rpms of it — the same as the filter, which never ships them.
+- Per-component mock options are not offered: the ALBS UI has none (its mock options apply to the whole module) and ALBS reads only the build's mock options and `refs[0]`'s `module_enable`. Use `definitions` / `excludes` for the whole build.
+
 ## Example: creating a release plan
 
 Ask the agent: *"Create a release plan for build 62316 on AlmaLinux-8."*
@@ -450,7 +477,7 @@ The preview adds a `NOTE` when Red Hat does not tie one of the given CVEs to the
 ```bash
 pip install -e ".[test]"
 
-# Unit tests (no network, 526 tests)
+# Unit tests (no network, 558 tests)
 pytest tests/test_client_unit.py tests/test_server_unit.py tests/test_cli_unit.py -v
 
 # Integration tests (hits real ALBS API and git.almalinux.org, read-only, 42 tests)

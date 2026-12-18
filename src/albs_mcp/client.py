@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 import httpx
+import yaml
 
 from .constants import (
     ALBS_API,
@@ -265,12 +266,142 @@ def module_component(url: str, names: Any) -> str:
     return slug
 
 
+def _filtered_rpms(modules_yaml: str, module_name: str) -> set[str]:
+    """`filter: rpms` of the module in a preview's modulemd template: rpms
+    the module never ships, so ALBS never finds them released."""
+    try:
+        docs = list(yaml.safe_load_all(modules_yaml))
+    except yaml.YAMLError:
+        return set()
+    for doc in docs:
+        data = (doc or {}).get("data") if isinstance(doc, dict) else None
+        if isinstance(data, dict) and data.get("name", module_name) == module_name:
+            return set(((data.get("filter") or {}).get("rpms")) or [])
+    return set()
+
+
+def module_component_plan(
+    preview: dict[str, Any],
+    component_refs: dict[str, str] | None = None,
+    only_components: list[str] | None = None,
+    skip_components: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Decide, per component ref of a module preview, what a build does.
+
+    The same per-component controls the ALBS web UI module editor has
+    ("Refs" tab: add an item to the build / disable it; a component from
+    another ref): ALBS builds the refs with `enabled` and fills the module
+    with the `added_artifacts` (plus the newest packages it knows released)
+    of the others.
+
+    - preview: ALBS marks a component to build when it finds no released
+      packages of the ref's tagged commit — also, every time, a component
+      whose rpm is in the modulemd `filter` (it never reaches the repos).
+    - only_components: build exactly these (even ones ALBS would reuse),
+      skip every other one. Not together with skip_components.
+    - skip_components: do not build these, the rest as the preview says.
+    - component_refs: build the component from this ref (always built; not
+      together with skipping it).
+
+    Fail-fast on a name that is no component, on a component both built and
+    skipped, on nothing left to build and on a missing ref to build.
+    Returns one dict per ref in preview order: component, url, git_ref,
+    build, reason, exist, reused (released packages ALBS put in the
+    module for it), filtered, source ("preview" or the parameter that
+    decided: "component_refs", "only_components", "skip_components").
+    """
+    name = preview["module_name"]
+    stream = preview["module_stream"]
+    overrides = dict(component_refs or {})
+    only = list(dict.fromkeys(only_components or []))
+    skip = list(dict.fromkeys(skip_components or []))
+    if only and skip:
+        raise ValueError(
+            "Pass only_components or skip_components, not both: "
+            "only_components already skips every component it does not list."
+        )
+    both = sorted(set(skip) & set(overrides))
+    if both:
+        raise ValueError(
+            f"Component(s) both skipped and given a ref in component_refs: "
+            f"{', '.join(both)}. A component_refs entry builds the component."
+        )
+    asked = set(overrides) | set(only) | set(skip)
+    filtered = _filtered_rpms(preview.get("modules_yaml") or "", name)
+
+    plan: list[dict[str, Any]] = []
+    for ref in preview.get("refs") or []:
+        component = module_component(ref.get("url") or "", asked)
+        reused = len(ref.get("added_artifacts") or [])
+        albs_build = bool(ref.get("enabled", True))
+        is_filtered = component in filtered
+        if albs_build:
+            reason = "ALBS preview: no released build of this ref"
+            if is_filtered:
+                reason = ("ALBS preview: rpm is in the modulemd filter, never "
+                          "released, so ALBS always rebuilds it")
+        else:
+            reason = f"ALBS preview: already built, reuses {reused} released package(s)"
+        build, source, git_ref = albs_build, "preview", ref.get("git_ref")
+        if component in overrides:
+            build, source = True, "component_refs"
+            git_ref = overrides[component]
+            reason = f"user: component_refs (preview ref {ref.get('git_ref')})"
+        elif only:
+            build, source = component in only, "only_components"
+            reason = ("user: only_components" if build
+                      else "user: not in only_components")
+        elif component in skip:
+            build, source = False, "skip_components"
+            reason = "user: skip_components"
+        if source != "preview" and not build:
+            if not albs_build:
+                reason += f"; reuses {reused} released package(s)"
+            elif is_filtered:
+                reason += ("; ALBS would build it — the module gets no rpms "
+                           "of it (filtered, never shipped)")
+            else:
+                reason += ("; ALBS would build it — the module gets the newest "
+                           "packages of it ALBS knows released, if any")
+        plan.append({
+            "component": component,
+            "url": ref.get("url") or "",
+            "git_ref": git_ref,
+            "build": build,
+            "reason": reason,
+            "exist": ref.get("exist", True) is not False or component in overrides,
+            "reused": reused,
+            "filtered": is_filtered,
+            "source": source,
+        })
+
+    unknown = sorted(asked - {p["component"] for p in plan})
+    if unknown:
+        names = sorted(p["component"] for p in plan)
+        raise ValueError(
+            f"Not a component of {name}:{stream}: {', '.join(unknown)}. "
+            f"Components: {', '.join(names)}."
+        )
+    if not any(p["build"] for p in plan):
+        why = ("every component is skipped" if asked else
+               "every component ref is disabled (ALBS found them already built)")
+        raise ValueError(f"Module {name}:{stream} has no component to build: {why}.")
+    absent = [f"{p['url']} {p['git_ref']}" for p in plan if p["build"] and not p["exist"]]
+    if absent:
+        raise ValueError(
+            f"Component branch does not exist for: {', '.join(absent)}. "
+            f"Give it a ref that exists (component_refs) or skip it "
+            f"(skip_components)."
+        )
+    return plan
+
+
 def build_module_task(
     preview: dict[str, Any],
     dependency_streams: list[str] | None,
     module_platform_version: str,
     module_version: str | None = None,
-    component_refs: dict[str, str] | None = None,
+    plan: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Turn a /builds/get_module_preview/ answer into a module build task.
 
@@ -288,12 +419,16 @@ def build_module_task(
     stream; one for a module the template does not mention is only enabled
     in mock (like adding a module in the UI's module editor).
 
-    `component_refs` maps a component to the git ref to build it from, over
-    the preview's branch, and builds it even when ALBS would reuse it. The
-    preview puts the `a` branch only on components the `autopatch` org has
-    an `a<N>` branch of, so a package patched straight in rpms/ (php) comes
-    with its `c` branch. Fail-fast on a name that is no component.
+    `plan` (module_component_plan of this preview; default: the preview as
+    is) decides which components are built and from which ref; a ref keeps
+    the preview's `added_artifacts`, which ALBS puts in the module for a
+    component it does not build. The preview puts the `a` branch only on
+    components the `autopatch` org has an `a<N>` branch of, so a package
+    patched straight in rpms/ (php) comes with its `c` branch —
+    component_refs gives it another ref.
     """
+    if plan is None:
+        plan = module_component_plan(preview)
     name = preview["module_name"]
     stream = preview["module_stream"]
     template = preview.get("enabled_modules") or {}
@@ -347,38 +482,18 @@ def build_module_task(
         if item not in module_enable:
             module_enable.append(item)
 
-    overrides = dict(component_refs or {})
     refs: list[dict[str, Any]] = []
-    for ref in preview.get("refs") or []:
+    for ref, step in zip(preview.get("refs") or [], plan):
         ref = dict(ref)
-        component = module_component(ref.get("url") or "", overrides)
-        if component in overrides:
-            ref["git_ref"] = overrides.pop(component)
-            ref["enabled"] = True
+        if step["source"] == "component_refs":
             ref["exist"] = True  # the preview checked its own branch; this one is checked by the caller
+        ref["git_ref"] = step["git_ref"]
+        ref["enabled"] = step["build"]
         mock_options = dict(ref.get("mock_options") or {})
         mock_options["module_enable"] = list(module_enable)
         ref["mock_options"] = mock_options
         ref["test_configuration"] = {}
         refs.append(ref)
-    if overrides:
-        names = sorted(module_component(r.get("url") or "", ()) for r in refs)
-        raise ValueError(
-            f"Not a component of {name}:{stream}: {', '.join(sorted(overrides))}. "
-            f"Components: {', '.join(names)}."
-        )
-    enabled_refs = [r for r in refs if r.get("enabled", True)]
-    if not enabled_refs:
-        raise ValueError(
-            f"Module {name}:{stream} has no component to build: every "
-            f"component ref is disabled (ALBS found them already built)."
-        )
-    absent = [r["url"] for r in enabled_refs if r.get("exist") is False]
-    if absent:
-        raise ValueError(
-            f"Component branch '{refs[0]['git_ref']}' does not exist for: "
-            f"{', '.join(absent)}."
-        )
 
     return {
         "module_name": name,
@@ -989,7 +1104,7 @@ class ALBSClient:
         r.raise_for_status()
         return r.json()
 
-    async def create_module_build(
+    async def plan_module_build(
         self,
         module_url: str,
         branch: str,
@@ -1005,15 +1120,16 @@ class ALBSClient:
         linked_builds: list[int] | None = None,
         independent_tasks: bool = False,
         component_refs: dict[str, str] | None = None,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Create a module build the way the ALBS web UI does. Requires JWT.
+        only_components: list[str] | None = None,
+        skip_components: list[str] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Prepare a module build the way the ALBS web UI does. Requires JWT.
 
         Validates the platform/arches/flavors, takes the module preview for
-        `branch`, resolves the dependency streams (build_module_task) and
-        posts one module task. ALBS then computes version, context and the
-        `.module_elX...` dist itself. `component_refs` builds the named
-        components from the given refs (build_module_task); each one must
-        exist in git. Returns (created build, module task that was sent).
+        `branch`, resolves the dependency streams and decides per component
+        what to build (build_module_task / module_component_plan). A
+        `component_refs` ref must exist in git. Nothing is created (the
+        preview is read-only). Returns (build payload, component plan).
         """
         platform_entries = await self._platform_entries(
             [platform], arch_list, independent_tasks
@@ -1036,20 +1152,22 @@ class ALBSClient:
             module_url, branch, platform,
             platform_entries[0]["arch_list"], flav_ids,
         )
+        plan = module_component_plan(
+            preview, component_refs, only_components, skip_components
+        )
         task = build_module_task(
             preview, dependency_streams, module_platform_version, module_version,
-            component_refs,
+            plan,
         )
-        if component_refs:
-            missing = [
-                f"{r['url']} {r['git_ref']}" for r in task["refs"]
-                if module_component(r["url"], component_refs) in component_refs
-                and not await self.git_ref_exists(r["url"], r["git_ref"])
-            ]
-            if missing:
-                raise ValueError(
-                    f"Git ref does not exist on git.almalinux.org: {', '.join(missing)}."
-                )
+        missing = [
+            f"{p['url']} {p['git_ref']}" for p in plan
+            if p["source"] == "component_refs"
+            and not await self.git_ref_exists(p["url"], p["git_ref"])
+        ]
+        if missing:
+            raise ValueError(
+                f"Git ref does not exist on git.almalinux.org: {', '.join(missing)}."
+            )
         data: dict[str, Any] = {
             "platforms": platform_entries,
             "tasks": [task],
@@ -1063,7 +1181,23 @@ class ALBSClient:
             data["mock_options"] = mock_options
         if flav_ids:
             data["platform_flavors"] = flav_ids
-        return await self._post_build(data), task
+        return data, plan
+
+    async def create_module_build(
+        self,
+        module_url: str,
+        branch: str,
+        platform: str,
+        **options: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+        """Create a module build (plan_module_build, then post it). Requires
+        JWT. ALBS then computes version, context and the `.module_elX...`
+        dist itself. Returns (created build, module task sent, plan).
+        """
+        data, plan = await self.plan_module_build(
+            module_url, branch, platform, **options
+        )
+        return await self._post_build(data), data["tasks"][0], plan
 
     async def git_ref_type(self, repo_url: str, ref: str) -> int | None:
         """ALBS ref_type of *ref* in a git.almalinux.org repo.

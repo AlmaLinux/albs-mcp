@@ -14,6 +14,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -1303,6 +1304,24 @@ def _apply_build_configs(
     return list(groups.values())
 
 
+def _format_module_plan(task: dict[str, Any], plan: list[dict[str, Any]]) -> list[str]:
+    """Module, dependencies and one [build]/[skip] line per component."""
+    deps = task["enabled_modules"]
+    refs = task["refs"]
+    lines = [
+        f"Module: {task['module_name']}:{task['module_stream']} "
+        f"(platform version {task['module_platform_version']})",
+        f"Buildrequires: {', '.join(deps['buildtime']) or '-'}",
+        f"Requires: {', '.join(deps['runtime']) or '-'}",
+        f"Mock module_enable: {', '.join(refs[0]['mock_options']['module_enable'])}",
+        f"Components ({sum(p['build'] for p in plan)}/{len(plan)} to build):",
+    ]
+    for p in plan:
+        state = "build" if p["build"] else "skip"
+        lines.append(f"  - {p['component']} {p['git_ref']}  [{state}] {p['reason']}")
+    return lines
+
+
 async def create_module_build(
     platform: str,
     module: str,
@@ -1319,6 +1338,9 @@ async def create_module_build(
     linked_builds: list[int] | None = None,
     independent_tasks: bool = False,
     component_refs: list[str] | None = None,
+    only_components: list[str] | None = None,
+    skip_components: list[str] | None = None,
+    dry_run: bool = False,
 ) -> str:
     if not module or not branch or not platform:
         return "Error: platform, module and branch are required."
@@ -1329,6 +1351,8 @@ async def create_module_build(
             return (f"Error: component ref {spec!r} must be in 'name=ref' form, "
                     f"e.g. 'php=a8-stream-7.4'.")
         overrides[name.strip()] = ref.strip()
+    only = [c.strip() for c in only_components or [] if c.strip()]
+    skip = [c.strip() for c in skip_components or [] if c.strip()]
     module = module.strip()
     if module.startswith(("http://", "https://")):
         module_url = module
@@ -1346,50 +1370,60 @@ async def create_module_build(
         defs["__spec_check_template"] = "exit 0;"
 
     client = _get_client()
+    options: dict[str, Any] = {
+        "arch_list": arch_list,
+        "dependency_streams": dependency_streams,
+        "module_platform_version": module_platform_version,
+        "module_version": module_version,
+        "beta": beta,
+        "additional_flavors": flavors,
+        "excludes": excludes.split() if excludes else None,
+        "definitions": defs,
+        "linked_builds": linked_builds,
+        "independent_tasks": independent_tasks,
+        "component_refs": overrides or None,
+        "only_components": only or None,
+        "skip_components": skip or None,
+    }
     try:
-        result, task = await client.create_module_build(
-            module_url=module_url,
-            branch=branch.strip(),
-            platform=platform,
-            arch_list=arch_list,
-            dependency_streams=dependency_streams,
-            module_platform_version=module_platform_version,
-            module_version=module_version,
-            beta=beta,
-            additional_flavors=flavors,
-            excludes=excludes.split() if excludes else None,
-            definitions=defs,
-            linked_builds=linked_builds,
-            independent_tasks=independent_tasks,
-            component_refs=overrides or None,
-        )
+        if dry_run:
+            data, plan = await client.plan_module_build(
+                module_url=module_url, branch=branch.strip(), platform=platform,
+                **options,
+            )
+            task = data["tasks"][0]
+        else:
+            result, task, plan = await client.create_module_build(
+                module_url=module_url, branch=branch.strip(), platform=platform,
+                **options,
+            )
     except ValueError as e:
         return f"Error: {e}"
     except Exception as e:
-        return _api_error("creating module build", e)
+        return _api_error(
+            "previewing module build" if dry_run else "creating module build", e
+        )
 
-    refs = task["refs"]
-    enabled = [r for r in refs if r.get("enabled", True)]
-    deps = task["enabled_modules"]
-    lines = [
-        "Module build created successfully!",
-        f"Build ID: {result['id']}",
-        f"Created at: {result['created_at']}",
-        f"URL: https://build.almalinux.org/build/{result['id']}",
-        "",
-        f"Module: {task['module_name']}:{task['module_stream']} "
-        f"(platform version {task['module_platform_version']})",
-        f"Buildrequires: {', '.join(deps['buildtime']) or '-'}",
-        f"Requires: {', '.join(deps['runtime']) or '-'}",
-        f"Mock module_enable: {', '.join(refs[0]['mock_options']['module_enable'])}",
-        f"Components ({len(enabled)}/{len(refs)} to build):",
-    ]
-    for r in refs:
-        state = "build" if r.get("enabled", True) else "skip (already built)"
-        repo = r["url"].rstrip("/").split("/")[-1].removesuffix(".git")
-        lines.append(f"  - {repo} {r['git_ref']}  [{state}]")
+    if dry_run:
+        arches = data["platforms"][0]["arch_list"]
+        lines = [
+            "Module build plan (dry run) — NOTHING was created.",
+            f"Platform: {platform} ({', '.join(arches)})",
+            "",
+        ]
+    else:
+        lines = [
+            "Module build created successfully!",
+            f"Build ID: {result['id']}",
+            f"Created at: {result['created_at']}",
+            f"URL: https://build.almalinux.org/build/{result['id']}",
+            "",
+        ]
+    lines += _format_module_plan(task, plan)
     if skip_tests:
         lines.append("Tests disabled (__spec_check_template)")
+    if dry_run:
+        lines.append("To create it, repeat the same request without dry run.")
     return "\n".join(lines)
 
 

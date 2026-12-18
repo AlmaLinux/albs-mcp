@@ -10,6 +10,7 @@ import pytest
 from albs_mcp.client import (
     ALBSClient,
     build_module_task,
+    module_component_plan,
     check_build_refs,
     clip_line,
     extract_el_version,
@@ -1945,9 +1946,8 @@ PHP_PREVIEW = dict(PERL_DBI_PREVIEW, module_name="php", module_stream="7.4", ref
 
 def test_build_module_task_component_refs_build_from_the_given_ref():
     """php: no autopatch/php, so ALBS's preview gives c8-stream-7.4 (and would reuse it)."""
-    task = build_module_task(
-        PHP_PREVIEW, ["perl:5.26"], "8.10", component_refs={"php": "a8-stream-7.4"},
-    )
+    plan = module_component_plan(PHP_PREVIEW, component_refs={"php": "a8-stream-7.4"})
+    task = build_module_task(PHP_PREVIEW, ["perl:5.26"], "8.10", plan=plan)
     php, apcu = task["refs"]
     assert (php["git_ref"], php["enabled"]) == ("a8-stream-7.4", True)
     assert (apcu["git_ref"], apcu["enabled"]) == ("c8-stream-7.4", False)
@@ -1956,7 +1956,7 @@ def test_build_module_task_component_refs_build_from_the_given_ref():
 
 def test_build_module_task_component_refs_unknown_component():
     with pytest.raises(ValueError, match=r"Not a component of php:7.4: phpp\. Components: php, php-pecl-apcu"):
-        build_module_task(PHP_PREVIEW, ["perl:5.26"], "8.10", component_refs={"phpp": "a8"})
+        module_component_plan(PHP_PREVIEW, component_refs={"phpp": "a8"})
 
 
 @pytest.mark.asyncio
@@ -1968,7 +1968,7 @@ async def test_create_module_build_component_refs_checks_the_ref_in_git(client):
         _mock_response({"id": 103600, "created_at": "2026-11-19T00:00:00"}),
     ])
     client._http.get = AsyncMock(return_value=_mock_response({}))
-    result, task = await client.create_module_build(
+    result, task, _ = await client.create_module_build(
         "https://git.almalinux.org/modules/php.git", "c8-stream-7.4", "AlmaLinux-8",
         dependency_streams=["perl:5.26"], component_refs={"php": "a8-stream-7.4"},
     )
@@ -1992,6 +1992,236 @@ async def test_create_module_build_component_ref_missing_in_git_posts_nothing(cl
         )
     assert client._http.post.call_count == 1  # the preview only
     assert [c[0][0].rsplit("/", 2)[-2] for c in client._http.get.call_args_list] == ["branches", "tags"]
+
+
+# perl-libwww-perl:6.34 on AlmaLinux-8 (ALBS preview of c8-stream-6.34, trimmed):
+# only perl-HTTP-Date changed; the five filtered components are never released,
+# so the preview marks them to build on every rebuild (builds 116573/116574).
+LWP_FILTERED = [
+    "perl-Digest-SHA1", "perl-HTTP-Daemon", "perl-Test-Fatal",
+    "perl-Test-Pod", "perl-Test-RequiresInternet",
+]
+LWP_YAML = """---
+document: modulemd
+version: 2
+data:
+  name: perl-libwww-perl
+  stream: "6.34"
+  filter:
+    rpms:
+""" + "".join(f"    - {n}\n" for n in LWP_FILTERED) + """  components:
+    rpms:
+      perl-HTTP-Date:
+        rationale: A run-time dependency.
+...
+---
+document: modulemd
+version: 2
+data:
+  name: perl-libwww-perl-devel
+  stream: "6.34"
+...
+"""
+
+
+def _lwp_ref(name, enabled, artifacts=0, exist=True):
+    return {
+        "url": f"https://git.almalinux.org/rpms/{name}.git",
+        "git_ref": "c8-stream-6.34",
+        "exist": exist,
+        "enabled": enabled,
+        "added_artifacts": [f"{name}-1.0-1.module_el8.noarch.rpm"] * artifacts,
+        "mock_options": {"definitions": {"_without_perl_Test_Fatal_enables_extra_test": "1"}},
+        "ref_type": 1,
+    }
+
+
+LWP_PREVIEW = {
+    "refs": [
+        _lwp_ref("perl-Data-Dump", False, 2),
+        _lwp_ref("perl-Digest-SHA1", True),
+        _lwp_ref("perl-HTTP-Date", True),
+        _lwp_ref("perl-Test-Pod", True),
+        _lwp_ref("perl-Test-RequiresInternet", True),
+        _lwp_ref("perl-Test-Fatal", True),
+        _lwp_ref("perl-HTTP-Daemon", True),
+        _lwp_ref("perl-libwww-perl", False, 2),
+    ],
+    "module_name": "perl-libwww-perl",
+    "module_stream": "6.34",
+    "modules_yaml": LWP_YAML,
+    "enabled_modules": {
+        "buildtime": ["perl:", "perl-IO-Socket-SSL:"],
+        "runtime": ["perl:", "perl-IO-Socket-SSL:"],
+    },
+    "git_ref": "c8-stream-6.34",
+}
+LWP_STREAMS = ["perl:5.26", "perl-IO-Socket-SSL:2.066"]
+
+
+def _by_name(plan):
+    return {p["component"]: p for p in plan}
+
+
+def test_module_component_plan_preview_marks_filtered_components():
+    plan = _by_name(module_component_plan(LWP_PREVIEW))
+    assert [n for n, p in plan.items() if p["build"]] == [
+        "perl-Digest-SHA1", "perl-HTTP-Date", "perl-Test-Pod",
+        "perl-Test-RequiresInternet", "perl-Test-Fatal", "perl-HTTP-Daemon",
+    ]
+    for name in LWP_FILTERED:
+        assert plan[name]["filtered"] and plan[name]["source"] == "preview"
+        assert "modulemd filter" in plan[name]["reason"]
+    assert plan["perl-HTTP-Date"]["reason"] == "ALBS preview: no released build of this ref"
+    assert not plan["perl-HTTP-Date"]["filtered"]
+    assert plan["perl-Data-Dump"]["reason"] == (
+        "ALBS preview: already built, reuses 2 released package(s)"
+    )
+
+
+def test_module_component_plan_only_components_builds_just_the_changed_one():
+    plan = _by_name(module_component_plan(LWP_PREVIEW, only_components=["perl-HTTP-Date"]))
+    assert [n for n, p in plan.items() if p["build"]] == ["perl-HTTP-Date"]
+    assert plan["perl-HTTP-Date"]["reason"] == "user: only_components"
+    assert plan["perl-Test-Pod"]["source"] == "only_components"
+    assert plan["perl-Test-Pod"]["reason"] == (
+        "user: not in only_components; ALBS would build it — the module gets "
+        "no rpms of it (filtered, never shipped)"
+    )
+    assert plan["perl-Data-Dump"]["reason"] == (
+        "user: not in only_components; reuses 2 released package(s)"
+    )
+
+
+def test_build_module_task_only_components_payload():
+    """What the one-off script of builds 116579/116580 sent: refs[].enabled only for perl-HTTP-Date."""
+    plan = module_component_plan(LWP_PREVIEW, only_components=["perl-HTTP-Date"])
+    task = build_module_task(LWP_PREVIEW, LWP_STREAMS, "8.10", plan=plan)
+    enabled = [r["url"].split("/")[-1] for r in task["refs"] if r["enabled"]]
+    assert enabled == ["perl-HTTP-Date.git"]
+    assert len(task["refs"]) == len(LWP_PREVIEW["refs"])
+    # skipped refs keep the packages ALBS puts in the module for them
+    assert task["refs"][0]["added_artifacts"] == LWP_PREVIEW["refs"][0]["added_artifacts"]
+    assert all(r["git_ref"] == "c8-stream-6.34" for r in task["refs"])
+    assert task["enabled_modules"]["buildtime"] == LWP_STREAMS
+    assert LWP_PREVIEW["refs"][1]["enabled"] is True  # preview not mutated
+
+
+def test_module_component_plan_skip_filtered_components():
+    plan = _by_name(module_component_plan(LWP_PREVIEW, skip_components=LWP_FILTERED))
+    assert [n for n, p in plan.items() if p["build"]] == ["perl-HTTP-Date"]
+    assert plan["perl-HTTP-Daemon"]["reason"].startswith("user: skip_components; ALBS would build it")
+    assert plan["perl-HTTP-Date"]["source"] == "preview"
+
+
+def test_module_component_plan_only_components_forces_a_released_component():
+    plan = _by_name(module_component_plan(
+        LWP_PREVIEW, only_components=["perl-libwww-perl", "perl-HTTP-Date"],
+    ))
+    assert plan["perl-libwww-perl"]["build"] is True
+    assert plan["perl-libwww-perl"]["reason"] == "user: only_components"
+
+
+def test_module_component_plan_only_components_with_component_refs():
+    plan = _by_name(module_component_plan(
+        LWP_PREVIEW, component_refs={"perl-Data-Dump": "a8-stream-6.34"},
+        only_components=["perl-HTTP-Date"],
+    ))
+    assert [n for n, p in plan.items() if p["build"]] == ["perl-Data-Dump", "perl-HTTP-Date"]
+    assert plan["perl-Data-Dump"]["git_ref"] == "a8-stream-6.34"
+    assert plan["perl-Data-Dump"]["reason"] == "user: component_refs (preview ref c8-stream-6.34)"
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({"only_components": ["perl-HTTP-Date"], "skip_components": ["perl-Test-Pod"]},
+     "not both"),
+    ({"only_components": ["perl-HTTP-Dates"]},
+     r"Not a component of perl-libwww-perl:6\.34: perl-HTTP-Dates\. Components: perl-Data-Dump, "),
+    ({"skip_components": ["perl-Test-Pod", "nope"]}, "Not a component .*: nope"),
+    ({"skip_components": [r["url"].split("/")[-1][:-4] for r in LWP_PREVIEW["refs"]]},
+     "no component to build: every component is skipped"),
+    ({"skip_components": ["perl-HTTP-Date"], "component_refs": {"perl-HTTP-Date": "a8"}},
+     "both skipped and given a ref in component_refs: perl-HTTP-Date"),
+])
+def test_module_component_plan_rejects(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        module_component_plan(LWP_PREVIEW, **kwargs)
+
+
+def test_module_component_plan_missing_branch_can_be_skipped():
+    preview = dict(LWP_PREVIEW, refs=[
+        _lwp_ref("perl-HTTP-Date", True),
+        _lwp_ref("perl-Gone", True, exist=False),
+    ])
+    with pytest.raises(ValueError, match="does not exist for: .*perl-Gone.git c8-stream-6.34"):
+        module_component_plan(preview)
+    plan = module_component_plan(preview, skip_components=["perl-Gone"])
+    assert [p["build"] for p in plan] == [True, False]
+
+
+def test_module_component_plan_only_components_refuses_a_missing_branch():
+    preview = dict(LWP_PREVIEW, refs=[
+        _lwp_ref("perl-HTTP-Date", True),
+        _lwp_ref("perl-Gone", False, exist=False),
+    ])
+    with pytest.raises(ValueError, match="does not exist for: .*perl-Gone"):
+        module_component_plan(preview, only_components=["perl-Gone"])
+
+
+def test_module_component_plan_component_name_with_plus():
+    preview = dict(LWP_PREVIEW, refs=[
+        _lwp_ref("perl-HTTP-Date", True),
+        dict(_lwp_ref("libsigc-", True), url="https://git.almalinux.org/rpms/libsigcplusplus20.git"),
+    ])
+    plan = module_component_plan(preview, skip_components=["libsigc++20"])
+    assert [(p["component"], p["build"]) for p in plan] == [
+        ("perl-HTTP-Date", True), ("libsigc++20", False),
+    ]
+
+
+def test_module_component_plan_unparsable_template_has_no_filter_hint():
+    plan = module_component_plan(dict(LWP_PREVIEW, modules_yaml="{: not yaml"))
+    assert not any(p["filtered"] for p in plan)
+
+
+def _lwp_client(client):
+    client._platforms_cache = {"AlmaLinux-8": AL8_PLATFORM["arch_list"]}
+    client.get_platforms = AsyncMock(return_value=[AL8_PLATFORM])
+    client._http.post = AsyncMock(side_effect=[
+        _mock_response(LWP_PREVIEW),
+        _mock_response({"id": 116579, "created_at": "2026-12-18T00:00:00"}),
+    ])
+    return client
+
+
+@pytest.mark.asyncio
+async def test_plan_module_build_creates_nothing(client):
+    _lwp_client(client)
+    data, plan = await client.plan_module_build(
+        "https://git.almalinux.org/modules/perl-libwww-perl.git", "c8-stream-6.34",
+        "AlmaLinux-8", dependency_streams=LWP_STREAMS,
+        only_components=["perl-HTTP-Date"],
+    )
+    assert client._http.post.await_count == 1  # the preview only
+    assert [p["component"] for p in plan if p["build"]] == ["perl-HTTP-Date"]
+    assert [r["enabled"] for r in data["tasks"][0]["refs"]] == [p["build"] for p in plan]
+
+
+@pytest.mark.asyncio
+async def test_create_module_build_only_components_posts_one_enabled_ref(client):
+    _lwp_client(client)
+    result, task, plan = await client.create_module_build(
+        "https://git.almalinux.org/modules/perl-libwww-perl.git", "c8-stream-6.34",
+        "AlmaLinux-8", dependency_streams=LWP_STREAMS,
+        skip_components=LWP_FILTERED,
+    )
+    assert result["id"] == 116579
+    posted = client._http.post.call_args_list[1][1]["json"]["tasks"][0]
+    assert posted == task
+    assert [r["url"].split("/")[-1] for r in posted["refs"] if r["enabled"]] == [
+        "perl-HTTP-Date.git",
+    ]
+    assert len(plan) == len(posted["refs"])
 
 
 @pytest.mark.asyncio
@@ -2037,7 +2267,7 @@ def _module_client(client):
 @pytest.mark.asyncio
 async def test_create_module_build_payload(client):
     _module_client(client)
-    result, task = await client.create_module_build(
+    result, task, _ = await client.create_module_build(
         "https://git.almalinux.org/modules/perl-DBI.git", "c8-stream-1.641",
         "AlmaLinux-8", dependency_streams=["perl:5.26"],
         definitions={"__spec_check_template": "exit 0;"},
@@ -2077,7 +2307,7 @@ async def test_create_module_build_without_stream_posts_nothing(client):
 @pytest.mark.asyncio
 async def test_create_module_build_platform_version(client):
     _module_client(client)
-    _, task = await client.create_module_build(
+    _, task, _ = await client.create_module_build(
         "u", "c8-stream-1.641", "AlmaLinux-8",
         dependency_streams=["perl:5.26"], module_platform_version="8.9",
     )
@@ -2105,7 +2335,7 @@ async def test_create_module_build_beta_flavor_version(client):
     ])
     with patch("albs_mcp.client.BETA_PLATFORM_FLAVORS",
                {"AlmaLinux-8": ["AlmaLinux-8-beta"]}):
-        _, task = await client.create_module_build(
+        _, task, _ = await client.create_module_build(
             "u", "c8-stream-1.641", "AlmaLinux-8",
             dependency_streams=["perl:5.26"], beta=True,
         )
